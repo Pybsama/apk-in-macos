@@ -205,10 +205,12 @@ public enum PEInspector {
             )
         }
 
-        // Classic RPG Maker XP / VX / VX Ace (Game.ini + RGSS*.dll), Wolf RPG, Kirikiri/KAG:
+        // Classic RPG Maker XP / VX / VX Ace (Game.ini + RGSS*.dll in root or System/), Wolf RPG, Kirikiri/KAG:
         // extract true game title from Game.ini and auto-select Japanese (Shift-JIS) locale when needed.
         let dirItems = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
-        let hasRGSS = dirItems.contains { $0.lowercased().hasPrefix("rgss") && $0.lowercased().hasSuffix(".dll") }
+        let systemItems = (try? fm.contentsOfDirectory(atPath: dir.appendingPathComponent("System").path)) ?? []
+        let allRGSSItems = dirItems + systemItems
+        let hasRGSS = allRGSSItems.contains { $0.lowercased().hasPrefix("rgss") && $0.lowercased().hasSuffix(".dll") }
         let gameIniURL = dir.appendingPathComponent("Game.ini")
         let hasWolfOrKrkr = fm.fileExists(atPath: dir.appendingPathComponent("GuruGuruSMF4.dll").path)
             || fm.fileExists(atPath: dir.appendingPathComponent("Data.wolf").path)
@@ -223,7 +225,7 @@ public enum PEInspector {
                 chosenTitle = preferFolderIfGeneric(base.displayName, folderName: dir.lastPathComponent)
             }
             let isJP = detectJapaneseHint(in: dir, title: chosenTitle)
-                || dirItems.contains { $0.lowercased().hasPrefix("rgss10") && $0.lowercased().hasSuffix("j.dll") }
+                || allRGSSItems.contains { $0.lowercased().hasPrefix("rgss10") && $0.lowercased().hasSuffix("j.dll") }
             return PEExecutableInfo(
                 sourcePath: base.sourcePath,
                 displayName: chosenTitle,
@@ -266,7 +268,10 @@ public enum PEInspector {
     }
 
     private static func preferFolderIfGeneric(_ name: String, folderName: String) -> String {
-        let genericNames: Set<String> = ["game", "player", "launcher", "start", "run", "nwjs", "electron"]
+        let genericNames: Set<String> = [
+            "game", "player", "launcher", "start", "run", "nwjs", "electron",
+            "ruby game scripting system"
+        ]
         if genericNames.contains(name.lowercased()) {
             let cleaned = prettifyGameFolderName(folderName)
             if !cleaned.isEmpty && !["downloads", "desktop", "documents"].contains(cleaned.lowercased()) {
@@ -274,6 +279,36 @@ public enum PEInspector {
             }
         }
         return name
+    }
+
+    /// Detects PE executables/DLLs compressed with 32-bit packers (e.g. ASPack `.aspack`, UPX)
+    /// whose self-modifying SEH stubs crash under Wine WoW64 on Apple Silicon.
+    public static func hasPackedPESection(at path: String) -> Bool {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? fh.close() }
+        let headerData = fh.readData(ofLength: 8192)
+        return hasPackedPESection(in: headerData)
+    }
+
+    public static func hasPackedPESection(in data: Data) -> Bool {
+        let r = ByteReader(data)
+        guard r.u16(0) == 0x5A4D, let peOffU32 = r.u32(0x3C) else { return false }
+        let pe = Int(peOffU32)
+        guard r.u32(pe) == 0x00004550,
+              let numSections = r.u16(pe + 6),
+              let optHeaderSize = r.u16(pe + 20) else { return false }
+        let secTable = pe + 24 + Int(optHeaderSize)
+        let packedNames: Set<String> = [".aspack", "aspack", "upx0", "upx1", ".upx0", ".upx1", ".themida", ".vmp0"]
+        for i in 0..<Int(numSections) {
+            let off = secTable + i * 40
+            guard off + 8 <= data.count else { break }
+            let raw = data[off..<(off + 8)].prefix(while: { $0 != 0 })
+            let name = String(decoding: raw, as: UTF8.self).lowercased()
+            if packedNames.contains(name) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func parseGameIniTitle(at url: URL) -> String? {

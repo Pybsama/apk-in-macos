@@ -37,6 +37,7 @@ public actor WineEngine {
     nonisolated public let nwjsDir: URL
     nonisolated public let nwjsProfilesDir: URL
     nonisolated public let nwjsWrappersDir: URL
+    nonisolated public let wineWrappersDir: URL
     nonisolated public let prefixDir: URL
     nonisolated public let driveCDir: URL
     nonisolated public let shelfAppsDir: URL
@@ -57,6 +58,7 @@ public actor WineEngine {
         self.nwjsDir = base.appendingPathComponent("nwjs-arm64", isDirectory: true)
         self.nwjsProfilesDir = base.appendingPathComponent("nwjs-profiles", isDirectory: true)
         self.nwjsWrappersDir = base.appendingPathComponent("nwjs-wrappers", isDirectory: true)
+        self.wineWrappersDir = base.appendingPathComponent("wine-wrappers", isDirectory: true)
         self.prefixDir = base.appendingPathComponent("prefix", isDirectory: true)
         self.driveCDir = prefixDir.appendingPathComponent("drive_c", isDirectory: true)
         self.shelfAppsDir = driveCDir.appendingPathComponent("ShelfApps", isDirectory: true)
@@ -571,9 +573,16 @@ public actor WineEngine {
                 try? logHandle?.close()
                 throw WineRuntimeError.wineNotFound
             }
+            let effectiveExePath = Self.prepareClassicRPGMakerLaunchIfNeeded(
+                executablePath: item.executablePath,
+                workDir: workDir,
+                appID: item.id,
+                driveCDir: driveCDir,
+                wrappersRoot: wineWrappersDir
+            )
             let invocation = buildWineInvocation(
                 paths: paths,
-                args: (item.isConsoleApp ? ["wineconsole", item.executablePath] : [item.executablePath]) + item.arguments
+                args: (item.isConsoleApp ? ["wineconsole", effectiveExePath] : [effectiveExePath]) + item.arguments
             )
             proc.executableURL = URL(fileURLWithPath: invocation.executable)
             proc.arguments = invocation.arguments
@@ -671,6 +680,142 @@ public actor WineEngine {
         } catch {
             return (workDir, profileDir)
         }
+    }
+
+    /// Prepares a non-destructive symlink launch wrapper for classic RPG Maker XP/VX/VX Ace games
+    /// when `Game.ini` either:
+    /// 1) references an ASPack/UPX-packed RGSS DLL (e.g. packed `RGSS300.dll` which crashes under
+    ///    Wine WoW64 SEH) while a clean unpacked sibling (`RGSS301.dll`) sits alongside it, or
+    /// 2) requests an Enterbrain RTP (`RTP=RPGVXAce`) not installed in the Wine prefix even though
+    ///    the game already bundles local `Graphics/` and `Audio/` assets.
+    ///
+    /// Saves continue to write directly into the user's real game folder (`currentDirectoryURL`),
+    /// and any non-symlink files inside `wrapperDir` are preserved across launches.
+    public static func prepareClassicRPGMakerLaunchIfNeeded(
+        executablePath: String,
+        workDir: URL,
+        appID: String,
+        driveCDir: URL,
+        wrappersRoot: URL
+    ) -> String {
+        let fm = FileManager.default
+        let gameIniURL = workDir.appendingPathComponent("Game.ini")
+        guard fm.fileExists(atPath: gameIniURL.path),
+              let rawData = try? Data(contentsOf: gameIniURL) else {
+            return executablePath
+        }
+        let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let usedEncoding: String.Encoding
+        let text: String
+        if let s = String(data: rawData, encoding: .utf8) {
+            text = s; usedEncoding = .utf8
+        } else if let s = String(data: rawData, encoding: .shiftJIS) {
+            text = s; usedEncoding = .shiftJIS
+        } else if let s = String(data: rawData, encoding: gbk) {
+            text = s; usedEncoding = gbk
+        } else {
+            return executablePath
+        }
+
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var patchedLines = lines
+        var needsPatch = false
+
+        for idx in patchedLines.indices {
+            let trimmed = patchedLines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+
+            // 1) Swap packed RGSS DLL (e.g. ASPack RGSS300.dll) to clean unpacked sibling (e.g. RGSS301.dll)
+            if lower.hasPrefix("library=") {
+                let rawRel = String(trimmed.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let posixRel = rawRel.replacingOccurrences(of: "\\", with: "/")
+                let dllURL = workDir.appendingPathComponent(posixRel)
+                if fm.fileExists(atPath: dllURL.path), PEInspector.hasPackedPESection(at: dllURL.path) {
+                    let parentDir = dllURL.deletingLastPathComponent()
+                    let currentLower = dllURL.lastPathComponent.lowercased()
+                    let siblings = (try? fm.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: nil)) ?? []
+                    let cleanReplacement = siblings
+                        .filter { url in
+                            let name = url.lastPathComponent.lowercased()
+                            return name != currentLower
+                                && name.hasPrefix("rgss3")
+                                && name.hasSuffix(".dll")
+                                && !PEInspector.hasPackedPESection(at: url.path)
+                        }
+                        .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                        .first
+                    if let replacement = cleanReplacement {
+                        let relParent = (posixRel as NSString).deletingLastPathComponent
+                        let newWinRel = relParent.isEmpty
+                            ? replacement.lastPathComponent
+                            : "\(relParent.replacingOccurrences(of: "/", with: "\\"))\\\(replacement.lastPathComponent)"
+                        patchedLines[idx] = "Library=\(newWinRel)"
+                        needsPatch = true
+                    }
+                }
+            }
+
+            // 2) Clear RTP=... when Wine prefix lacks Enterbrain RTP but game bundles local Graphics/ + Audio/
+            if lower.hasPrefix("rtp=") {
+                let rtpName = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rtpName.isEmpty {
+                    let rtpInstalled =
+                        fm.fileExists(atPath: driveCDir.appendingPathComponent("Program Files (x86)/Common Files/Enterbrain/RGSS3/\(rtpName)").path)
+                        || fm.fileExists(atPath: driveCDir.appendingPathComponent("Program Files/Common Files/Enterbrain/RGSS3/\(rtpName)").path)
+                        || fm.fileExists(atPath: driveCDir.appendingPathComponent("Program Files (x86)/Common Files/Enterbrain/RGSS2/\(rtpName)").path)
+                        || fm.fileExists(atPath: driveCDir.appendingPathComponent("Program Files (x86)/Common Files/Enterbrain/RGSS/\(rtpName)").path)
+                    let hasLocalGraphics = ((try? fm.contentsOfDirectory(atPath: workDir.appendingPathComponent("Graphics").path))?.isEmpty == false)
+                    let hasLocalAudio = ((try? fm.contentsOfDirectory(atPath: workDir.appendingPathComponent("Audio").path))?.isEmpty == false)
+                    if !rtpInstalled && hasLocalGraphics && hasLocalAudio {
+                        patchedLines[idx] = "RTP="
+                        needsPatch = true
+                    }
+                }
+            }
+        }
+
+        guard needsPatch else { return executablePath }
+
+        let safeID = appID.isEmpty ? "rpgmaker-app" : appID
+        let wrapperDir = wrappersRoot.appendingPathComponent(safeID, isDirectory: true)
+        do {
+            try fm.createDirectory(at: wrapperDir, withIntermediateDirectories: true)
+            // Refresh symlinks without deleting any real user files that might exist in wrapperDir
+            let existing = (try? fm.contentsOfDirectory(at: wrapperDir, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? []
+            for item in existing {
+                let isLink = (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+                if isLink {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            let sourceEntries = try fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
+            for entry in sourceEntries {
+                if entry.lastPathComponent.lowercased() == "game.ini" { continue }
+                let linkURL = wrapperDir.appendingPathComponent(entry.lastPathComponent)
+                if !fm.fileExists(atPath: linkURL.path) {
+                    try? fm.createSymbolicLink(at: linkURL, withDestinationURL: entry)
+                }
+            }
+            // Some localized RPG Maker releases bundle fonts in `Font/` instead of `Fonts/`
+            let fontDir = workDir.appendingPathComponent("Font")
+            let fontsLink = wrapperDir.appendingPathComponent("Fonts")
+            if fm.fileExists(atPath: fontDir.path), !fm.fileExists(atPath: fontsLink.path) {
+                try? fm.createSymbolicLink(at: fontsLink, withDestinationURL: fontDir)
+            }
+
+            let outText = patchedLines.joined(separator: "\r\n")
+            let outData = outText.data(using: usedEncoding) ?? Data(outText.utf8)
+            try outData.write(to: wrapperDir.appendingPathComponent("Game.ini"), options: .atomic)
+
+            let exeName = URL(fileURLWithPath: executablePath).lastPathComponent
+            let wrappedExe = wrapperDir.appendingPathComponent(exeName)
+            if fm.fileExists(atPath: wrappedExe.path) {
+                return wrappedExe.path
+            }
+        } catch {
+            return executablePath
+        }
+        return executablePath
     }
 
     private static func readLogDelta(from url: URL, offset: UInt64) -> String {
@@ -808,6 +953,10 @@ public actor WineEngine {
                     mutated = true
                 } else if items[i].arguments.isEmpty && !rechecked.recommendedArguments.isEmpty {
                     items[i].arguments = rechecked.recommendedArguments
+                    mutated = true
+                } else if items[i].appName.lowercased() == "ruby game scripting system",
+                          rechecked.displayName.lowercased() != "ruby game scripting system" {
+                    items[i].appName = rechecked.displayName
                     mutated = true
                 }
             }

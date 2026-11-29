@@ -374,6 +374,75 @@ import WineRuntime
     #expect(fm.fileExists(atPath: direct.profileDir.path))
 }
 
+@Test func peInspectorAndWineEngineFixPackedRGSS300AndSystemFolderTitle() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("rgss-wrap-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let gameDir = root.appendingPathComponent("BLACKSOULS 1", isDirectory: true)
+    let sysDir = gameDir.appendingPathComponent("System", isDirectory: true)
+    try fm.createDirectory(at: sysDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: gameDir.appendingPathComponent("Graphics/Titles1", isDirectory: true), withIntermediateDirectories: true)
+    try fm.createDirectory(at: gameDir.appendingPathComponent("Audio/BGM", isDirectory: true), withIntermediateDirectories: true)
+    try Data([0]).write(to: gameDir.appendingPathComponent("Graphics/Titles1/title.png"))
+    try Data([0]).write(to: gameDir.appendingPathComponent("Audio/BGM/theme.ogg"))
+
+    let exeURL = gameDir.appendingPathComponent("Game.exe")
+    try makeSyntheticPE64(machine: 0x014C, subsystem: 2).write(to: exeURL)
+
+    // Packed RGSS300.dll containing `.aspack` section + clean RGSS301.dll
+    let packedDLL = makeSyntheticPEWithSection(name: ".aspack")
+    let cleanDLL = makeSyntheticPEWithSection(name: ".text")
+    try packedDLL.write(to: sysDir.appendingPathComponent("RGSS300.dll"))
+    try cleanDLL.write(to: sysDir.appendingPathComponent("RGSS301.dll"))
+
+    let origIni = "[Game]\r\nRTP=RPGVXAce\r\nLibrary=System\\RGSS300.dll\r\nScripts=Data\\Scripts.rvdata2\r\nTitle=BLACK SOULS\r\n"
+    try origIni.write(to: gameDir.appendingPathComponent("Game.ini"), atomically: true, encoding: .utf8)
+
+    // 1. PEInspector detects System/RGSS*.dll and uses Game.ini Title
+    let info = PEInspector.inspect(path: exeURL.path)
+    #expect(info.displayName == "BLACK SOULS")
+    #expect(PEInspector.hasPackedPESection(at: sysDir.appendingPathComponent("RGSS300.dll").path) == true)
+    #expect(PEInspector.hasPackedPESection(at: sysDir.appendingPathComponent("RGSS301.dll").path) == false)
+
+    // 2. WineEngine creates a non-destructive wrapper pointing to clean RGSS301.dll & clearing missing RTP
+    let driveC = root.appendingPathComponent("drive_c", isDirectory: true)
+    let wrappers = root.appendingPathComponent("wine-wrappers", isDirectory: true)
+    let effectiveExe = WineEngine.prepareClassicRPGMakerLaunchIfNeeded(
+        executablePath: exeURL.path,
+        workDir: gameDir,
+        appID: "black-souls-1",
+        driveCDir: driveC,
+        wrappersRoot: wrappers
+    )
+    #expect(effectiveExe != exeURL.path)
+    let wrappedDir = URL(fileURLWithPath: effectiveExe).deletingLastPathComponent()
+    let patchedIni = try String(contentsOf: wrappedDir.appendingPathComponent("Game.ini"), encoding: .utf8)
+    #expect(patchedIni.contains("Library=System\\RGSS301.dll"))
+    #expect(patchedIni.contains("RTP=\r\n") || patchedIni.hasSuffix("RTP="))
+    // Original Game.ini remains untouched
+    let untouchedIni = try String(contentsOf: gameDir.appendingPathComponent("Game.ini"), encoding: .utf8)
+    #expect(untouchedIni == origIni)
+}
+
+private func makeSyntheticPEWithSection(name: String) -> Data {
+    var d = Data(count: 0x200)
+    d[0] = 0x4D; d[1] = 0x5A
+    let pe = 0x80
+    d[0x3C] = UInt8(pe)
+    d[pe] = 0x50; d[pe + 1] = 0x45
+    d[pe + 4] = 0x4C; d[pe + 5] = 0x01 // i386
+    d[pe + 6] = 1; d[pe + 7] = 0       // 1 section
+    d[pe + 20] = 0xE0; d[pe + 21] = 0  // OptionalHeader32 size = 224
+    let secOff = pe + 24 + 0xE0
+    if d.count < secOff + 40 { d.append(Data(count: secOff + 40 - d.count)) }
+    let nameBytes = Array(name.utf8.prefix(8))
+    for (i, b) in nameBytes.enumerated() {
+        d[secOff + i] = b
+    }
+    return d
+}
+
 // MARK: - Synthetic PE & VS_VERSIONINFO Builders
 
 private func makeSyntheticPE64(machine: UInt16, subsystem: UInt16) -> Data {
