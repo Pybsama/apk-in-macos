@@ -6,6 +6,16 @@ public enum WindowsExecutionBackend: String, Codable, Equatable, Sendable {
     case wine
     /// NW.js / RPG Maker MV·MZ / HTML5 Windows package run natively via macOS ARM64 NW.js.
     case nativeNWJS
+    /// Classic RPG Maker XP / VX / VX Ace (RGSS1-3) run natively via Apple Silicon Metal `mkxp-z`.
+    case nativeMKXPZ
+
+    public var badgeLabel: String {
+        switch self {
+        case .wine: return "Wine"
+        case .nativeNWJS: return "NW.js"
+        case .nativeMKXPZ: return "mkxp-z"
+        }
+    }
 }
 
 /// Per-app Windows ANSI locale (similar to Locale Emulator on Windows), solving mojibake
@@ -43,6 +53,9 @@ public struct WindowsAppItem: Identifiable, Codable, Hashable, Sendable {
     public var isConsoleApp: Bool
     public var iconPath: String?
     public var shortcutPath: String?
+    public var isolatedBottle: Bool
+    public var backendLockedByUser: Bool
+    public var bookmarkData: Data?
     public var addedAt: Date
 
     public init(
@@ -58,6 +71,9 @@ public struct WindowsAppItem: Identifiable, Codable, Hashable, Sendable {
         isConsoleApp: Bool = false,
         iconPath: String? = nil,
         shortcutPath: String? = nil,
+        isolatedBottle: Bool = false,
+        backendLockedByUser: Bool = false,
+        bookmarkData: Data? = nil,
         addedAt: Date = Date()
     ) {
         self.id = id
@@ -72,12 +88,16 @@ public struct WindowsAppItem: Identifiable, Codable, Hashable, Sendable {
         self.isConsoleApp = isConsoleApp
         self.iconPath = iconPath
         self.shortcutPath = shortcutPath
+        self.isolatedBottle = isolatedBottle
+        self.backendLockedByUser = backendLockedByUser
+        self.bookmarkData = bookmarkData
         self.addedAt = addedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, appName, executablePath, workingDirectoryPath, arguments, backend, locale
-        case versionName, companyName, isConsoleApp, iconPath, shortcutPath, addedAt
+        case versionName, companyName, isConsoleApp, iconPath, shortcutPath
+        case isolatedBottle, backendLockedByUser, bookmarkData, addedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -94,6 +114,9 @@ public struct WindowsAppItem: Identifiable, Codable, Hashable, Sendable {
         self.isConsoleApp = try c.decodeIfPresent(Bool.self, forKey: .isConsoleApp) ?? false
         self.iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath)
         self.shortcutPath = try c.decodeIfPresent(String.self, forKey: .shortcutPath)
+        self.isolatedBottle = try c.decodeIfPresent(Bool.self, forKey: .isolatedBottle) ?? false
+        self.backendLockedByUser = try c.decodeIfPresent(Bool.self, forKey: .backendLockedByUser) ?? false
+        self.bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
         self.addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
     }
 }

@@ -20,6 +20,7 @@ public final class ShelfStore {
     /// Pending "lower priority, then sleep" countdown while no Android window is open.
     private var idleTask: Task<Void, Never>?
     private var runtimeBackgrounded = false
+    private var inFlightSources: Set<String> = []
 
     public init() {
         windows.onActiveKeysChanged = { [weak self] keys in
@@ -153,23 +154,32 @@ public final class ShelfStore {
         guard !apkURLs.isEmpty else { return }
         NSApp.activate(ignoringOtherApps: true)
         for url in apkURLs {
-            Task { await installSingleAPK(url: url) }
+            let key = url.standardizedFileURL.path
+            guard !inFlightSources.contains(key) else { continue }
+            inFlightSources.insert(key)
+            Task { await installSingleAPK(url: url, sourceKey: key) }
         }
     }
 
-    private func installSingleAPK(url: URL) async {
+    private func installSingleAPK(url: URL, sourceKey: String) async {
         let fallbackName = url.deletingPathExtension().lastPathComponent
         let tile = InstallingTile(sourcePath: url.path, appName: fallbackName, iconPath: nil, stageText: tr("识别中", "Reading"))
         installingTiles.append(tile)
         noteActivity()
 
+        var tempDirToClean: String?
         defer {
+            if let dir = tempDirToClean {
+                try? FileManager.default.removeItem(atPath: dir)
+            }
+            inFlightSources.remove(sourceKey)
             installingTiles.removeAll { $0.id == tile.id }
             reconsiderIdle()
         }
 
         do {
             let pkgInfo = try await engine.inspectAPK(url.path)
+            tempDirToClean = pkgInfo.tempExtractDir
             updateTile(tile.id, name: pkgInfo.appName, icon: pkgInfo.iconPath, stage: sandboxState.isReady ? tr("安装中", "Installing") : tr("启动环境", "Starting"))
 
             if let reason = pkgInfo.incompatibilityReason {
@@ -183,6 +193,7 @@ public final class ShelfStore {
 
             updateTile(tile.id, name: pkgInfo.appName, icon: pkgInfo.iconPath, stage: tr("安装中", "Installing"))
             try await engine.install(pkgInfo)
+            tempDirToClean = nil
 
             let existing = apps.first(where: { $0.packageName == pkgInfo.packageName })
             var item = AndroidAppItem(

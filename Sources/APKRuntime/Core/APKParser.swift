@@ -128,7 +128,13 @@ public enum APKParser {
             return s0 < s1
         }) ?? compatible[0]
 
-        var info = try await inspectSingleAPK(apkPath: chosenBase, aapt2: aapt2, iconCacheDir: iconCacheDir)
+        var info: APKPackageInfo
+        do {
+            info = try await inspectSingleAPK(apkPath: chosenBase, aapt2: aapt2, iconCacheDir: iconCacheDir)
+        } catch {
+            try? fm.removeItem(at: extractDir)
+            throw error
+        }
         var resolvedIcon = info.iconPath
         let topIcon = extractDir.appendingPathComponent("icon.png")
         if resolvedIcon == nil, fm.fileExists(atPath: topIcon.path) {

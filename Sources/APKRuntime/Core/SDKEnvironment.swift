@@ -35,10 +35,17 @@ public enum SDKEnvironment {
         let candidates = [
             env["ANDROID_SDK_ROOT"],
             env["ANDROID_HOME"],
-            "\(NSHomeDirectory())/Library/Android/sdk"
+            "\(NSHomeDirectory())/Library/Android/sdk",
+            "/opt/homebrew/share/android-commandlinetools",
+            "/usr/local/share/android-commandlinetools"
         ].compactMap { $0 }.filter { !$0.isEmpty }
 
-        guard let root = candidates.first(where: { fm.fileExists(atPath: $0) }) else {
+        // Prefer a root that actually contains platform-tools/adb, falling back to any existing root
+        // so missing-tool errors point at the right directory.
+        let root = candidates.first(where: { fm.isExecutableFile(atPath: "\($0)/platform-tools/adb") })
+            ?? candidates.first(where: { fm.fileExists(atPath: $0) })
+
+        guard let root else {
             throw SDKError.missingSDK("\(NSHomeDirectory())/Library/Android/sdk")
         }
 

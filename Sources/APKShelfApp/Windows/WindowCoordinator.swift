@@ -13,59 +13,50 @@ public final class WindowCoordinator {
     public var onShortcutRequested: ((AndroidAppItem) -> Void)?
 
     public func openWindow(for item: AndroidAppItem, engine: SandboxEngine, mode: ChannelMode = .isolatedDisplay) async throws {
-        let key = (mode == .mainScreen) ? "__main__" : item.packageName
+        try await openController(
+            key: (mode == .mainScreen) ? "__main__" : item.packageName,
+            item: item,
+            mode: mode,
+            engine: engine,
+            width: item.windowWidth,
+            height: item.windowHeight
+        )
+    }
+
+    public func openMainScreen(engine: SandboxEngine) async throws {
+        try await openController(key: "__main__", item: nil, mode: .mainScreen, engine: engine, width: 390, height: 720)
+    }
+
+    private func openController(
+        key: String,
+        item: AndroidAppItem?,
+        mode: ChannelMode,
+        engine: SandboxEngine,
+        width: Int,
+        height: Int
+    ) async throws {
         if let existing = openControllers[key] {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            if mode == .mainScreen {
+            if mode == .mainScreen, let item {
                 await existing.switchApp(item)
             }
             return
         }
 
         let ctrl = AppWindowController(
-            key: key,
-            item: item,
-            mode: mode,
-            engine: engine,
-            width: item.windowWidth,
-            height: item.windowHeight,
-            staggerIndex: stagger
+            key: key, item: item, mode: mode, engine: engine,
+            width: width, height: height, staggerIndex: stagger
         )
         stagger += 1
-        bind(ctrl)
-        openControllers[key] = ctrl
-        onActiveKeysChanged?(activeKeys)
-
-        do {
-            try await ctrl.start()
-        } catch {
-            ctrl.closeNow()
-            openControllers.removeValue(forKey: key)
-            onActiveKeysChanged?(activeKeys)
-            throw error
+        ctrl.onClosed = { [weak self] k in
+            guard let self else { return }
+            self.openControllers.removeValue(forKey: k)
+            self.onActiveKeysChanged?(self.activeKeys)
         }
-    }
+        ctrl.onSizeSaved = { [weak self] pkg, w, h in self?.onWindowSizeSaved?(pkg, w, h) }
+        ctrl.onShortcutRequested = { [weak self] item in self?.onShortcutRequested?(item) }
 
-    public func openMainScreen(engine: SandboxEngine) async throws {
-        let key = "__main__"
-        if let existing = openControllers[key] {
-            existing.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let ctrl = AppWindowController(
-            key: key,
-            item: nil,
-            mode: .mainScreen,
-            engine: engine,
-            width: 390,
-            height: 720,
-            staggerIndex: stagger
-        )
-        stagger += 1
-        bind(ctrl)
         openControllers[key] = ctrl
         onActiveKeysChanged?(activeKeys)
 
@@ -90,19 +81,5 @@ public final class WindowCoordinator {
         openControllers.removeAll()
         for c in list { c.closeNow() }
         onActiveKeysChanged?(activeKeys)
-    }
-
-    private func bind(_ ctrl: AppWindowController) {
-        ctrl.onClosed = { [weak self] k in
-            guard let self else { return }
-            self.openControllers.removeValue(forKey: k)
-            self.onActiveKeysChanged?(self.activeKeys)
-        }
-        ctrl.onSizeSaved = { [weak self] pkg, w, h in
-            self?.onWindowSizeSaved?(pkg, w, h)
-        }
-        ctrl.onShortcutRequested = { [weak self] item in
-            self?.onShortcutRequested?(item)
-        }
     }
 }

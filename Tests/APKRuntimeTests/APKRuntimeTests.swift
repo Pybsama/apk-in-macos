@@ -1,5 +1,7 @@
 import APKRuntime
+import AppKit
 import Foundation
+import ShelfKit
 import Testing
 
 @Test func badgingParserExtractsChineseLabelAndHighestDensityIcon() throws {
@@ -127,4 +129,82 @@ import Testing
         "split_config.xxhdpi.apk",
         "split_config.zh.apk"
     ])
+}
+
+@Test func annexBScannerHandlesSlicedDataWithNonZeroStartIndex() {
+    // Mirrors BridgeClient's 12-byte frame header prefix + zero-copy Data slice (`body[12...]`).
+    let packet = Data([
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+        0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84
+    ])
+    let slice = packet[12...]
+    #expect(slice.startIndex == 12)
+    let ranges = AnnexBScanner.naluRanges(in: slice)
+    #expect(ranges.count == 3)
+    let units = AnnexBScanner.splitNALUs(slice)
+    #expect(units.map(AnnexBScanner.unitType) == [7, 8, 5])
+    #expect(units[0] == Data([0x67, 0x42, 0x00, 0x1E]))
+    #expect(units[2] == Data([0x65, 0x88, 0x84]))
+}
+
+@Test func shellCommandQuoteSyncTimeoutAndJSONStoreRoundTrip() throws {
+    let quoted = ShellCommand.shellQuote("a'b $(rm -rf) `id`")
+    #expect(quoted == "'a'\\''b $(rm -rf) `id`'")
+
+    let start = CFAbsoluteTimeGetCurrent()
+    ShellCommand.runSync("/bin/sleep", args: ["10"], timeout: 0.25)
+    let elapsed = CFAbsoluteTimeGetCurrent() - start
+    #expect(elapsed < 1.5)
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("shelf-json-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let sample = [AndroidAppItem(
+        packageName: "dev.test.one", appName: "One", versionName: "1.0", versionCode: "1",
+        addedAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )]
+    JSONShelfStore.save(sample, to: tmp)
+    let loaded = JSONShelfStore.load([AndroidAppItem].self, from: tmp)
+    #expect(loaded == sample)
+}
+
+@Test func iconImageCacheCachesAndInvalidatesOnDiskChange() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("icon-cache-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    func writePNG(color: NSColor, to url: URL) throws {
+        let img = NSImage(size: NSSize(width: 16, height: 16))
+        img.lockFocus()
+        color.setFill()
+        NSRect(x: 0, y: 0, width: 16, height: 16).fill()
+        img.unlockFocus()
+        let tiff = try #require(img.tiffRepresentation)
+        let rep = try #require(NSBitmapImageRep(data: tiff))
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        try png.write(to: url)
+    }
+
+    try writePNG(color: .systemRed, to: tmp)
+    let first = try #require(IconImageCache.shared.image(forPath: tmp.path))
+    let second = try #require(IconImageCache.shared.image(forPath: tmp.path))
+    #expect(first === second)
+
+    try writePNG(color: .systemBlue, to: tmp)
+    let future = Date().addingTimeInterval(5)
+    try FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: tmp.path)
+    let third = try #require(IconImageCache.shared.image(forPath: tmp.path))
+    #expect(third !== first)
+}
+
+@Test func processWatchdogDisarmsCleanlyWithoutFiringScript() async throws {
+    let marker = FileManager.default.temporaryDirectory.appendingPathComponent("wd-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: marker) }
+
+    let wd = ProcessWatchdog()
+    wd.arm(onCrashScript: "touch \(ShellCommand.shellQuote(marker.path))")
+    try await Task.sleep(nanoseconds: 60_000_000)
+    wd.disarm()
+    try await Task.sleep(nanoseconds: 120_000_000)
+    #expect(!FileManager.default.fileExists(atPath: marker.path))
 }

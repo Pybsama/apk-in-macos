@@ -3,37 +3,46 @@ import CoreMedia
 import Foundation
 
 public enum AnnexBScanner {
-    public static func splitNALUs(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
-        let n = bytes.count
+    /// Zero-copy NALU range scanner over raw bytes (relative to 0..<data.count).
+    public static func naluRanges(in data: Data) -> [Range<Int>] {
+        let n = data.count
         guard n >= 4 else { return [] }
-
-        var starts: [(prefix: Int, body: Int)] = []
-        var i = 0
-        while i + 2 < n {
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 {
-                    starts.append((3, i + 3))
-                    i += 3
-                    continue
-                } else if i + 3 < n && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    starts.append((4, i + 4))
-                    i += 4
-                    continue
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+            var starts: [(prefix: Int, body: Int)] = []
+            starts.reserveCapacity(4)
+            var i = 0
+            while i + 2 < n {
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    if bytes[i + 2] == 1 {
+                        starts.append((3, i + 3))
+                        i += 3
+                        continue
+                    } else if i + 3 < n && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                        starts.append((4, i + 4))
+                        i += 4
+                        continue
+                    }
                 }
+                i += 1
             }
-            i += 1
+            guard !starts.isEmpty else { return [] }
+            var ranges: [Range<Int>] = []
+            ranges.reserveCapacity(starts.count)
+            for idx in 0..<starts.count {
+                let s = starts[idx].body
+                let e = (idx + 1 < starts.count) ? (starts[idx + 1].body - starts[idx + 1].prefix) : n
+                if e > s { ranges.append(s..<e) }
+            }
+            return ranges
         }
-        guard !starts.isEmpty else { return [] }
+    }
 
-        var result: [Data] = []
-        result.reserveCapacity(starts.count)
-        for idx in 0..<starts.count {
-            let s = starts[idx].body
-            let e = (idx + 1 < starts.count) ? (starts[idx + 1].body - starts[idx + 1].prefix) : n
-            if e > s { result.append(Data(bytes[s..<e])) }
+    public static func splitNALUs(_ data: Data) -> [Data] {
+        let base = data.startIndex
+        return naluRanges(in: data).map { r in
+            Data(data[(base + r.lowerBound)..<(base + r.upperBound)])
         }
-        return result
     }
 
     public static func unitType(_ nalu: Data) -> UInt8 {
@@ -56,14 +65,13 @@ public final class H264DecoderFeed: @unchecked Sendable {
     }
 
     public func prepareForResize() {
-        lock.lock()
-        sps = nil
-        pps = nil
-        formatDesc = nil
-        awaitingIDR = true
-        let target = layer
-        lock.unlock()
-
+        let target: AVSampleBufferDisplayLayer? = lock.withLock {
+            sps = nil
+            pps = nil
+            formatDesc = nil
+            awaitingIDR = true
+            return layer
+        }
         DispatchQueue.main.async {
             target?.sampleBufferRenderer.flush()
         }
@@ -71,61 +79,68 @@ public final class H264DecoderFeed: @unchecked Sendable {
 
     public func pushConfig(_ annexB: Data) {
         let units = AnnexBScanner.splitNALUs(annexB)
-        lock.lock()
-        var changed = false
-        for u in units {
-            let t = AnnexBScanner.unitType(u)
-            if t == 7 && u != sps { sps = u; changed = true }
-            else if t == 8 && u != pps { pps = u; changed = true }
+        lock.withLock {
+            var changed = false
+            for u in units {
+                let t = AnnexBScanner.unitType(u)
+                if t == 7 && u != sps { sps = u; changed = true }
+                else if t == 8 && u != pps { pps = u; changed = true }
+            }
+            if changed {
+                rebuildFormatLocked()
+                awaitingIDR = true
+            }
         }
-        if changed {
-            rebuildFormatLocked()
-            awaitingIDR = true
-        }
-        lock.unlock()
     }
 
     public func pushFrame(_ annexB: Data, ptsUs: Int64, isKeyframe: Bool) {
-        let units = AnnexBScanner.splitNALUs(annexB)
-        guard !units.isEmpty else { return }
+        let ranges = AnnexBScanner.naluRanges(in: annexB)
+        guard !ranges.isEmpty else { return }
 
-        lock.lock()
-        var slices: [Data] = []
-        var configChanged = false
-        var hasIDR = isKeyframe
+        let base = annexB.startIndex
+        let decision: (format: CMVideoFormatDescription, slices: [Range<Int>], hasIDR: Bool, target: AVSampleBufferDisplayLayer?)? = lock.withLock {
+            var slices: [Range<Int>] = []
+            slices.reserveCapacity(ranges.count)
+            var configChanged = false
+            var hasIDR = isKeyframe
 
-        for u in units {
-            switch AnnexBScanner.unitType(u) {
-            case 7:
-                if u != sps { sps = u; configChanged = true }
-            case 8:
-                if u != pps { pps = u; configChanged = true }
-            case 5:
-                hasIDR = true
-                slices.append(u)
-            case 1, 6:
-                slices.append(u)
-            default:
-                break
+            for r in ranges {
+                let naluType = annexB[base + r.lowerBound] & 0x1F
+                switch naluType {
+                case 7:
+                    let u = Data(annexB[(base + r.lowerBound)..<(base + r.upperBound)])
+                    if u != sps { sps = u; configChanged = true }
+                case 8:
+                    let u = Data(annexB[(base + r.lowerBound)..<(base + r.upperBound)])
+                    if u != pps { pps = u; configChanged = true }
+                case 5:
+                    hasIDR = true
+                    slices.append(r)
+                case 1, 6:
+                    slices.append(r)
+                default:
+                    break
+                }
             }
+            if configChanged { rebuildFormatLocked() }
+            guard let fmt = formatDesc, !slices.isEmpty else { return nil }
+            if awaitingIDR {
+                guard hasIDR else { return nil }
+                awaitingIDR = false
+            }
+            return (fmt, slices, hasIDR, layer)
         }
-        if configChanged { rebuildFormatLocked() }
 
-        guard let fmt = formatDesc, !slices.isEmpty else {
-            lock.unlock()
-            return
-        }
-        if awaitingIDR {
-            if hasIDR { awaitingIDR = false }
-            else { lock.unlock(); return }
-        }
-        let target = layer
-        lock.unlock()
-
-        guard let sb = makeSampleBuffer(slices: slices, format: fmt, ptsUs: ptsUs, keyframe: hasIDR) else { return }
+        guard let decision, let target = decision.target else { return }
+        guard let sb = makeSampleBufferDirect(
+            source: annexB,
+            sliceRanges: decision.slices,
+            format: decision.format,
+            ptsUs: ptsUs,
+            keyframe: decision.hasIDR
+        ) else { return }
 
         DispatchQueue.main.async { [weak self] in
-            guard let target else { return }
             let renderer = target.sampleBufferRenderer
             if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
                 renderer.flush()
@@ -135,14 +150,16 @@ public final class H264DecoderFeed: @unchecked Sendable {
             }
             if renderer.isReadyForMoreMediaData {
                 renderer.enqueue(sb)
+            } else {
+                // Dropping a P-frame breaks decoder reference chain; request a clean IDR immediately.
+                self?.flagNeedsIDR()
+                self?.onNeedSyncFrame?()
             }
         }
     }
 
     private func flagNeedsIDR() {
-        lock.lock()
-        awaitingIDR = true
-        lock.unlock()
+        lock.withLock { awaitingIDR = true }
     }
 
     private func rebuildFormatLocked() {
@@ -167,29 +184,43 @@ public final class H264DecoderFeed: @unchecked Sendable {
         }
     }
 
-    private func makeSampleBuffer(slices: [Data], format: CMVideoFormatDescription, ptsUs: Int64, keyframe: Bool) -> CMSampleBuffer? {
+    /// Writes AVCC 4-byte length headers and NALU payloads directly into VideoToolbox's CMBlockBuffer
+    /// in a single copy pass, eliminating intermediate `[UInt8]` and `Data` allocations at 60 FPS.
+    private func makeSampleBufferDirect(
+        source: Data,
+        sliceRanges: [Range<Int>],
+        format: CMVideoFormatDescription,
+        ptsUs: Int64,
+        keyframe: Bool
+    ) -> CMSampleBuffer? {
         var total = 0
-        for s in slices { total += 4 + s.count }
-        var avcc = Data(capacity: total)
-        for s in slices {
-            var lenBE = UInt32(s.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { avcc.append(contentsOf: $0) }
-            avcc.append(s)
-        }
+        for r in sliceRanges { total += 4 + r.count }
 
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: total,
             blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: avcc.count, flags: 0, blockBufferOut: &block
+            offsetToData: 0, dataLength: total, flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block
         ) == kCMBlockBufferNoErr, let block else { return nil }
 
-        let copied = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
-        }
-        guard copied == kCMBlockBufferNoErr else { return nil }
+        var destPtr: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil, dataPointerOut: &destPtr) == kCMBlockBufferNoErr,
+              let destRaw = destPtr else { return nil }
 
-        var sampleSize = avcc.count
+        source.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress else { return }
+            var cursor = 0
+            for r in sliceRanges {
+                var lenBE = UInt32(r.count).bigEndian
+                memcpy(destRaw.advanced(by: cursor), &lenBE, 4)
+                cursor += 4
+                memcpy(destRaw.advanced(by: cursor), srcBase.advanced(by: r.lowerBound), r.count)
+                cursor += r.count
+            }
+        }
+
+        var sampleSize = total
         var timing = CMSampleTimingInfo(
             duration: .invalid,
             presentationTimeStamp: CMTime(value: ptsUs, timescale: 1_000_000),

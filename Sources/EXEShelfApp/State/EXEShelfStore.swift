@@ -17,8 +17,16 @@ public final class EXEShelfStore {
     public var activeAppIDs: Set<String> = []
     public var notice: InlineNotice?
 
-    private var prepareTask: Task<Void, Error>?
+    /// Track Wine, native NW.js, and native mkxp-z readiness independently so launching one engine
+    /// never causes a different backend to skip its runtime preparation.
+    private var wineReady = false
+    private var nwjsReady = false
+    private var mkxpzReady = false
+    private var prepareWineTask: Task<Void, Error>?
+    private var prepareNWJSTask: Task<Void, Error>?
+    private var prepareMKXPZTask: Task<Void, Error>?
     private var idleTask: Task<Void, Never>?
+    private var inFlightSources: Set<String> = []
 
     public init() {
         Task { await initialLoad() }
@@ -31,7 +39,6 @@ public final class EXEShelfStore {
             hasInstalledWine = await engine.hasLocalWine()
             sandboxState = .idle
 
-            // Refresh shortcuts if any item upgraded its name/icon (e.g. NW.js game title)
             for idx in apps.indices {
                 let item = apps[idx]
                 if let oldShortcut = item.shortcutPath,
@@ -54,13 +61,11 @@ public final class EXEShelfStore {
         notice = item
         Task {
             try? await Task.sleep(nanoseconds: isError ? 5_000_000_000 : 2_800_000_000)
-            if notice?.id == item.id {
-                notice = nil
-            }
+            if notice?.id == item.id { notice = nil }
         }
     }
 
-    // MARK: - Environment Preparation & Idle Policy
+    // MARK: - Independent Backend Readiness & Idle Policy
 
     public func ensureRuntimeForBackend(_ backend: WindowsExecutionBackend) async throws {
         switch backend {
@@ -69,21 +74,59 @@ public final class EXEShelfStore {
         case .nativeNWJS:
             idleTask?.cancel()
             idleTask = nil
-            if await engine.hasLocalNWJS() {
-                if !sandboxState.isReady {
-                    sandboxState = .ready(wineVersion: "NW.js")
+            if nwjsReady {
+                let hasNWJS = await engine.hasLocalNWJS()
+                if hasNWJS {
+                    if !sandboxState.isReady { sandboxState = .ready(wineVersion: "NW.js") }
+                    return
                 }
+            }
+            if let existing = prepareNWJSTask {
+                try await existing.value
                 return
             }
-            do {
+            let task = Task<Void, Error> {
                 let ver = try await engine.prepareNWJSEnvironment { [weak self] stage in
-                    Task { @MainActor in
-                        self?.sandboxState = stage
-                    }
+                    Task { @MainActor in self?.sandboxState = stage }
                 }
-                sandboxState = .ready(wineVersion: ver)
+                self.nwjsReady = true
+                if !self.wineReady { self.sandboxState = .ready(wineVersion: ver) }
+            }
+            prepareNWJSTask = task
+            defer { prepareNWJSTask = nil }
+            do {
+                try await task.value
             } catch {
-                sandboxState = .failed(error.localizedDescription)
+                if !wineReady { sandboxState = .failed(error.localizedDescription) }
+                throw error
+            }
+        case .nativeMKXPZ:
+            idleTask?.cancel()
+            idleTask = nil
+            if mkxpzReady {
+                let hasMKXPZ = await engine.hasLocalMKXPZ()
+                if hasMKXPZ {
+                    if !sandboxState.isReady { sandboxState = .ready(wineVersion: "mkxp-z") }
+                    return
+                }
+            }
+            if let existing = prepareMKXPZTask {
+                try await existing.value
+                return
+            }
+            let task = Task<Void, Error> {
+                let ver = try await engine.prepareMKXPZEnvironment { [weak self] stage in
+                    Task { @MainActor in self?.sandboxState = stage }
+                }
+                self.mkxpzReady = true
+                if !self.wineReady { self.sandboxState = .ready(wineVersion: ver) }
+            }
+            prepareMKXPZTask = task
+            defer { prepareMKXPZTask = nil }
+            do {
+                try await task.value
+            } catch {
+                if !wineReady { sandboxState = .failed(error.localizedDescription) }
                 throw error
             }
         }
@@ -94,8 +137,8 @@ public final class EXEShelfStore {
         idleTask = nil
         defer { reconsiderIdle() }
 
-        if sandboxState.isReady { return }
-        if let existing = prepareTask {
+        if wineReady { return }
+        if let existing = prepareWineTask {
             try await existing.value
             return
         }
@@ -103,15 +146,16 @@ public final class EXEShelfStore {
         let task = Task<Void, Error> {
             let ver = try await engine.prepareEnvironment { [weak self] stage in
                 Task { @MainActor in
-                    guard let self, self.prepareTask != nil, !self.sandboxState.isReady else { return }
+                    guard let self, self.prepareWineTask != nil, !self.wineReady else { return }
                     self.sandboxState = stage
                 }
             }
             self.hasInstalledWine = true
+            self.wineReady = true
             self.sandboxState = .ready(wineVersion: ver)
         }
-        prepareTask = task
-        defer { prepareTask = nil }
+        prepareWineTask = task
+        defer { prepareWineTask = nil }
 
         do {
             try await task.value
@@ -126,6 +170,7 @@ public final class EXEShelfStore {
         idleTask = nil
         sandboxState = .stopping
         await engine.sleep()
+        wineReady = false
         activeAppIDs.removeAll()
         sandboxState = .idle
     }
@@ -138,21 +183,17 @@ public final class EXEShelfStore {
     private func reconsiderIdle() {
         idleTask?.cancel()
         idleTask = nil
-        guard sandboxState.isReady, activeAppIDs.isEmpty, installingTiles.isEmpty else { return }
-        guard WineRuntimeSettings.idleSleepEnabled else { return }
+        guard wineReady, activeAppIDs.isEmpty, installingTiles.isEmpty, WineRuntimeSettings.idleSleepEnabled else { return }
 
         idleTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(WineRuntimeSettings.idleSleepAfter * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            guard self.sandboxState.isReady, self.activeAppIDs.isEmpty, self.installingTiles.isEmpty else { return }
+            guard !Task.isCancelled, let self, self.wineReady, self.activeAppIDs.isEmpty, self.installingTiles.isEmpty else { return }
             self.idleTask = nil
             await self.sleepEnvironment()
         }
     }
 
-    public func idleSettingChanged() {
-        reconsiderIdle()
-    }
+    public func idleSettingChanged() { reconsiderIdle() }
 
     public func graphicsSettingChanged() {
         Task {
@@ -169,12 +210,7 @@ public final class EXEShelfStore {
     public func pickAndRunExecutables() {
         let panel = NSOpenPanel()
         panel.title = tr("选择 Windows 程序、游戏目录或 ZIP 压缩包", "Choose Windows App, Game Folder, or ZIP")
-        panel.allowedContentTypes = [
-            UTType(filenameExtension: "exe") ?? .data,
-            UTType(filenameExtension: "msi") ?? .data,
-            .zip,
-            .folder
-        ]
+        panel.allowedContentTypes = [UTType(filenameExtension: "exe") ?? .data, UTType(filenameExtension: "msi") ?? .data, .zip, .folder]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         if panel.runModal() == .OK, !panel.urls.isEmpty {
@@ -187,28 +223,27 @@ public final class EXEShelfStore {
         guard !valid.isEmpty else { return }
         NSApp.activate(ignoringOtherApps: true)
         for url in valid {
-            Task { await importSingleFile(url: url) }
+            let key = url.standardizedFileURL.path
+            guard !inFlightSources.contains(key) else { continue }
+            inFlightSources.insert(key)
+            Task { await importSingleFile(url: url, sourceKey: key) }
         }
     }
 
-    private func importSingleFile(url: URL) async {
+    private func importSingleFile(url: URL, sourceKey: String) async {
         let fallbackName = url.deletingPathExtension().lastPathComponent
         var isDir: ObjCBool = false
         let isFolder = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-        let initialStage: String
-        if url.pathExtension.lowercased() == "zip" {
-            initialStage = tr("解压中", "Extracting")
-        } else if isFolder {
-            initialStage = tr("扫描目录", "Scanning")
-        } else {
-            initialStage = tr("识别中", "Reading")
-        }
+        let initialStage = url.pathExtension.lowercased() == "zip" ? tr("解压中", "Extracting")
+            : (isFolder ? tr("扫描目录", "Scanning") : tr("识别中", "Reading"))
+
         let tile = InstallingTile(sourcePath: url.path, appName: fallbackName, iconPath: nil, stageText: initialStage)
         installingTiles.append(tile)
         idleTask?.cancel()
         idleTask = nil
 
         defer {
+            inFlightSources.remove(sourceKey)
             installingTiles.removeAll { $0.id == tile.id }
             reconsiderIdle()
         }
@@ -230,15 +265,13 @@ public final class EXEShelfStore {
             case .portableExe:
                 updateTile(tile.id, name: info.displayName, icon: info.iconPath, stage: tr("加入书架", "Adding"))
                 var item = try await engine.stagePortableExecutable(info)
-                let existing = apps.first(where: { $0.id == item.id || $0.executablePath == item.executablePath })
-                if let existing {
+                if let existing = apps.first(where: { $0.id == item.id || $0.executablePath == item.executablePath }) {
                     item.addedAt = existing.addedAt
                 }
                 if let shortcutURL = try? await WineShortcutBuilder.createMacAppShortcut(for: item, hostAppPath: hostBundlePath()) {
                     item.shortcutPath = shortcutURL.path
                 }
                 upsertItems([item])
-
                 updateTile(tile.id, name: item.appName, icon: item.iconPath, stage: tr("打开中", "Opening"))
                 try await launchItem(item)
 
@@ -246,10 +279,8 @@ public final class EXEShelfStore {
                 updateTile(tile.id, name: info.displayName, icon: info.iconPath, stage: tr("运行安装器", "Running Setup"))
                 let discovered = try await engine.runInstallerAndDiscoverApps(info)
                 if discovered.isEmpty {
-                    showNotice(tr(
-                        "安装向导已结束；若未自动出现图标，可点右上角 + 从 C 盘选择主程序",
-                        "Installer finished; if no icon appeared, click + to pick the installed .exe from drive_c"
-                    ))
+                    showNotice(tr("安装向导已结束；若未自动出现图标，可点右上角 + 从 C 盘选择主程序",
+                                  "Installer finished; if no icon appeared, click + to pick the installed .exe from drive_c"))
                 } else {
                     var finalized: [WindowsAppItem] = []
                     for var item in discovered {
@@ -259,9 +290,7 @@ public final class EXEShelfStore {
                         finalized.append(item)
                     }
                     upsertItems(finalized)
-                    if let first = finalized.first {
-                        try? await launchItem(first)
-                    }
+                    if let first = finalized.first { try? await launchItem(first) }
                 }
             }
         } catch {
@@ -288,17 +317,72 @@ public final class EXEShelfStore {
         installingTiles[idx].stageText = stage
     }
 
-    // MARK: - Open, Shortcuts, Tools & Remove
+    // MARK: - Open, Relocate, Shortcuts, Tools & Remove
+
+    public func isExecutableMissing(_ item: WindowsAppItem) -> Bool {
+        !FileManager.default.fileExists(atPath: item.executablePath)
+    }
 
     public func openApp(_ item: WindowsAppItem) async {
-        do {
-            let hasNWJS = (item.backend == .nativeNWJS) ? await engine.hasLocalNWJS() : true
-            let needsPrep = (item.backend == .wine && !sandboxState.isReady) || !hasNWJS
-            if needsPrep {
-                showNotice(tr("正在启动 \(item.appName)…", "Starting \(item.appName)…"))
+        var target = item
+        if isExecutableMissing(target) {
+            // Try silent APFS inode bookmark self-healing before prompting the user
+            if let bm = target.bookmarkData, let healed = WineEngine.resolveBookmark(bm),
+               let idx = apps.firstIndex(where: { $0.id == target.id }) {
+                let oldDir = URL(fileURLWithPath: target.executablePath).deletingLastPathComponent().path
+                apps[idx].executablePath = healed.url.path
+                if apps[idx].workingDirectoryPath == oldDir || apps[idx].workingDirectoryPath == nil {
+                    apps[idx].workingDirectoryPath = healed.url.deletingLastPathComponent().path
+                }
+                if let refreshed = healed.refreshed { apps[idx].bookmarkData = refreshed }
+                await engine.saveShelf(apps)
+                target = apps[idx]
+                showNotice(tr("已自动定位移动后的文件：\(target.appName)", "Auto-located moved app: \(target.appName)"))
+            } else {
+                showNotice(tr("原路径已失效，请重新选择程序文件或游戏目录", "Original path missing — please locate the app or folder"))
+                await relocateExecutable(for: target, launchAfter: true)
+                return
             }
-            try await ensureRuntimeForBackend(item.backend)
-            try await launchItem(item)
+        }
+        do {
+            let needsPrep: Bool
+            switch target.backend {
+            case .wine: needsPrep = !wineReady
+            case .nativeNWJS: needsPrep = !(await engine.hasLocalNWJS())
+            case .nativeMKXPZ: needsPrep = !(await engine.hasLocalMKXPZ())
+            }
+            if needsPrep {
+                showNotice(tr("正在启动 \(target.appName)…", "Starting \(target.appName)…"))
+            }
+            try await ensureRuntimeForBackend(target.backend)
+            try await launchItem(target)
+        } catch {
+            showNotice(error.localizedDescription, isError: true)
+        }
+    }
+
+    /// Rebinds a moved/renamed `.exe` or game folder in place while preserving shelf identity and settings.
+    public func relocateExecutable(for item: WindowsAppItem, launchAfter: Bool = false) async {
+        let panel = NSOpenPanel()
+        panel.title = tr("重新定位 \(item.appName)", "Locate \(item.appName)")
+        panel.allowedContentTypes = [UTType(filenameExtension: "exe") ?? .data, .folder]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+
+        do {
+            let resolved = try await engine.resolveDroppedInput(picked)
+            let info = await engine.inspectExecutable(resolved.path)
+            guard let idx = apps.firstIndex(where: { $0.id == item.id }) else { return }
+            apps[idx].executablePath = resolved.path
+            apps[idx].workingDirectoryPath = info.recommendedWorkingDir ?? resolved.deletingLastPathComponent().path
+            apps[idx].bookmarkData = WineEngine.makeBookmark(forPath: resolved.path)
+            if let newIcon = info.iconPath { apps[idx].iconPath = newIcon }
+            await engine.saveShelf(apps)
+            showNotice(tr("已更新 \(item.appName) 路径", "Updated path for \(item.appName)"))
+            if launchAfter {
+                await openApp(apps[idx])
+            }
         } catch {
             showNotice(error.localizedDescription, isError: true)
         }
@@ -317,9 +401,7 @@ public final class EXEShelfStore {
     }
 
     public func openAppByDeepLink(_ id: String) async {
-        if apps.isEmpty {
-            apps = await engine.loadShelf()
-        }
+        if apps.isEmpty { apps = await engine.loadShelf() }
         guard let found = apps.first(where: { $0.id == id }) else {
             showNotice(tr("找不到对应的 Windows 程序", "Windows app not found on shelf"), isError: true)
             return
@@ -340,9 +422,7 @@ public final class EXEShelfStore {
                 try FileManager.default.copyItem(at: shortcutURL, to: desktop)
                 showNotice(tr("已复制到桌面", "Copied to Desktop"))
             }
-            if reveal {
-                NSWorkspace.shared.activateFileViewerSelecting([shortcutURL])
-            }
+            if reveal { NSWorkspace.shared.activateFileViewerSelecting([shortcutURL]) }
         } catch {
             showNotice(tr("创建快捷方式失败：\(error.localizedDescription)", "Could not create shortcut: \(error.localizedDescription)"), isError: true)
         }
@@ -361,18 +441,14 @@ public final class EXEShelfStore {
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
-            showNotice(tr("程序文件不存在", "Executable file not found"), isError: true)
+            showNotice(tr("程序文件不存在，可右键「重新定位」", "Executable missing — right-click to locate"), isError: true)
         }
     }
 
-    public func openShortcutsFolder() {
-        let dir = WineShortcutBuilder.shortcutsFolder
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(dir)
-    }
+    public func openShortcutsFolder() { openOrCreate(WineShortcutBuilder.shortcutsFolder) }
+    public func openDriveCFolder() { openOrCreate(engine.driveCDir) }
 
-    public func openDriveCFolder() {
-        let dir = engine.driveCDir
+    private func openOrCreate(_ dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
@@ -390,11 +466,10 @@ public final class EXEShelfStore {
         do {
             showNotice(tr("正在下载并安装 VC++ 运行库…", "Downloading and installing VC++ Runtime…"))
             try await engine.installVCRedistRuntime { [weak self] stage in
-                Task { @MainActor in
-                    self?.sandboxState = stage
-                }
+                Task { @MainActor in self?.sandboxState = stage }
             }
             hasInstalledWine = true
+            wineReady = true
             sandboxState = .ready(wineVersion: "Wine")
             reconsiderIdle()
             showNotice(tr("VC++ 运行库安装完成", "VC++ Runtime installed"))
@@ -407,9 +482,7 @@ public final class EXEShelfStore {
     public func rename(_ item: WindowsAppItem, to rawName: String) async {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = apps.firstIndex(where: { $0.id == item.id }) else { return }
-        if let oldShortcut = apps[idx].shortcutPath {
-            try? FileManager.default.removeItem(atPath: oldShortcut)
-        }
+        if let oldShortcut = apps[idx].shortcutPath { try? FileManager.default.removeItem(atPath: oldShortcut) }
         apps[idx].appName = trimmed
         if let updated = try? await WineShortcutBuilder.createMacAppShortcut(for: apps[idx], hostAppPath: hostBundlePath()) {
             apps[idx].shortcutPath = updated.path
@@ -423,9 +496,7 @@ public final class EXEShelfStore {
         do {
             try await ensureEnvironmentReady()
             try await engine.openWineConfig()
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
-        }
+        } catch { showNotice(error.localizedDescription, isError: true) }
     }
 
     public func setLocale(_ locale: WindowsAppLocale, for item: WindowsAppItem) async {
@@ -435,20 +506,36 @@ public final class EXEShelfStore {
         showNotice(tr("已设置区域：\(locale.label)（下次启动生效）", "Locale set to \(locale.label) (applies on next launch)"))
     }
 
-    public func toggleBackend(for item: WindowsAppItem) async {
+    public func toggleBackend(for item: WindowsAppItem, nativeAlternative: WindowsExecutionBackend) async {
         guard let idx = apps.firstIndex(where: { $0.id == item.id }) else { return }
         await engine.terminateApp(id: item.id)
-        let next: WindowsExecutionBackend = (apps[idx].backend == .nativeNWJS) ? .wine : .nativeNWJS
+        let next: WindowsExecutionBackend = (apps[idx].backend == .wine) ? nativeAlternative : .wine
         apps[idx].backend = next
-        if next == .wine && apps[idx].arguments.isEmpty {
+        apps[idx].backendLockedByUser = true
+        if next == .wine && nativeAlternative == .nativeNWJS && apps[idx].arguments.isEmpty {
             apps[idx].arguments = ["--in-process-gpu", "--use-gl=swiftshader", "--disable-gpu-compositing", "--no-sandbox"]
-        } else if next == .nativeNWJS {
+        } else if next != .wine {
             apps[idx].arguments = []
         }
         await engine.saveShelf(apps)
-        showNotice(next == .nativeNWJS
-            ? tr("已切换为原生引擎（金属 GPU 加速）", "Switched to Native Engine (Metal GPU)")
-            : tr("已切换为 Wine 兼容层运行", "Switched to Wine Compatibility Layer"))
+        switch next {
+        case .nativeNWJS:
+            showNotice(tr("已切换为原生 NW.js 引擎（Apple Silicon Metal）", "Switched to Native NW.js (Apple Silicon Metal)"))
+        case .nativeMKXPZ:
+            showNotice(tr("已切换为原生 mkxp-z 引擎（Apple Silicon Metal）", "Switched to Native mkxp-z (Apple Silicon Metal)"))
+        case .wine:
+            showNotice(tr("已切换为 Wine 兼容层运行", "Switched to Wine Compatibility Layer"))
+        }
+    }
+
+    public func toggleIsolatedBottle(for item: WindowsAppItem) async {
+        guard let idx = apps.firstIndex(where: { $0.id == item.id }) else { return }
+        await engine.terminateApp(id: item.id)
+        apps[idx].isolatedBottle.toggle()
+        await engine.saveShelf(apps)
+        showNotice(apps[idx].isolatedBottle
+            ? tr("已启用独立 Wine 环境（APFS 零空间克隆）", "Enabled isolated Wine bottle (zero-copy APFS clone)")
+            : tr("已切回共享 Wine 环境", "Switched back to shared Wine bottle"))
     }
 
     public func remove(_ item: WindowsAppItem) async {
@@ -461,11 +548,8 @@ public final class EXEShelfStore {
 
     private func hostBundlePath() -> String {
         let url = Bundle.main.bundleURL
-        if url.pathExtension == "app" {
-            return url.path
-        }
-        let dist = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("dist/EXEInMacOS.app")
-        return dist.path
+        return url.pathExtension == "app"
+            ? url.path
+            : URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/EXEInMacOS.app").path
     }
 }

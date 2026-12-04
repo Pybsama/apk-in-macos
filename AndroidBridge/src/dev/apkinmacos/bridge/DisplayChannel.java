@@ -188,6 +188,7 @@ public final class DisplayChannel {
 
     private void drainEncoder(MediaCodec boundCodec) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        byte[] frameScratch = new byte[65536];
         while (active.get()) {
             MediaCodec current;
             synchronized (mediaLock) {
@@ -202,13 +203,15 @@ public final class DisplayChannel {
                         if (buf != null && info.size > 0) {
                             buf.position(info.offset);
                             buf.limit(info.offset + info.size);
-                            byte[] bytes = new byte[info.size];
-                            buf.get(bytes);
+                            if (frameScratch.length < info.size) {
+                                frameScratch = new byte[Math.max(info.size, frameScratch.length * 2)];
+                            }
+                            buf.get(frameScratch, 0, info.size);
                             if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                sendPacket(WireProtocol.PKT_CODEC_CONFIG, bytes);
+                                sendPacket(WireProtocol.PKT_CODEC_CONFIG, frameScratch, info.size);
                             } else {
                                 boolean keyframe = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                                sendFrame(keyframe ? 1 : 0, info.presentationTimeUs, bytes);
+                                sendFrame(keyframe ? 1 : 0, info.presentationTimeUs, frameScratch, info.size);
                             }
                         }
                     } finally {
@@ -361,26 +364,31 @@ public final class DisplayChannel {
         sendPacket(WireProtocol.PKT_RESIZED, bb.array());
     }
 
-    private void sendFrame(int flags, long ptsUs, byte[] frame) throws IOException {
+    private void sendFrame(int flags, long ptsUs, byte[] frame, int len) throws IOException {
         synchronized (sendLock) {
             out.writeByte(WireProtocol.PKT_VIDEO_FRAME);
-            out.writeInt(12 + frame.length);
+            out.writeInt(12 + len);
             out.writeInt(flags);
             out.writeLong(ptsUs);
-            out.write(frame);
+            out.write(frame, 0, len);
             out.flush();
         }
     }
 
     private void sendError(String message) throws IOException {
-        sendPacket(WireProtocol.PKT_ERROR, (message != null ? message : "Error").getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = (message != null ? message : "Error").getBytes(StandardCharsets.UTF_8);
+        sendPacket(WireProtocol.PKT_ERROR, bytes, bytes.length);
     }
 
     private void sendPacket(byte type, byte[] payload) throws IOException {
+        sendPacket(type, payload, payload.length);
+    }
+
+    private void sendPacket(byte type, byte[] payload, int len) throws IOException {
         synchronized (sendLock) {
             out.writeByte(type);
-            out.writeInt(payload.length);
-            if (payload.length > 0) out.write(payload);
+            out.writeInt(len);
+            if (len > 0) out.write(payload, 0, len);
             out.flush();
         }
     }

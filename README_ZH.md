@@ -13,7 +13,7 @@
 ## 核心特性
 
 - **拖入即用，零弹窗**：将 `.apk` / `.xapk` / `.apkm` 直接拖入书架，自动提取真实图标与应用名称、自动拉起隔离的 Android 15 ARM64 环境，并自动生成独立的 Mac `.app` 快捷方式（也可直接双击快捷方式或通过 `apkinmacos://open?pkg=` 唤起）。
-- **独立多窗口 + Retina 自适应缩放**：每个 Android 应用运行在独立的 `VirtualDisplay` 与硬件加速 H.264 显示流中，支持多开、自由缩放窗口、触控板滚轮、键盘输入与 `⌘V` 粘贴。
+- **独立多窗口 + Retina 缩放 + 原生 macOS 中文输入法**：每个 Android 应用运行在独立的 `VirtualDisplay` 与零拷贝硬件 H.264 显示流中，支持多开、自由缩放窗口、触控板滚轮、原生 macOS 拼音/双拼/日文/Emoji 输入法（`NSTextInputClient`）与 `⌘V` 粘贴。
 - **支持 `.xapk` / `.apkm` 分包与 `.obb` 数据包**：自动解包并过滤 `arm64-v8a` 兼容分包，通过 `adb install-multiple` 安装并自动推送配套 `.obb` 至 `/sdcard/Android/obb/`。
 - **直接拖文件进安卓窗口**：将图片、PDF、压缩包等文件拖入任意运行中的安卓窗口，自动推送到 `/sdcard/Download/` 并触发媒体库扫描。
 - **轻量省资源**：默认分配 `3 GB` 内存，自动停用非必要谷歌预装后台（保留 Play 服务、输入法与 WebView）；无窗口满 30 秒自动降为低优先级，空闲满 5 分钟自动保存快照并休眠回收内存（可在 `⋯ → 性能与资源` 随时调整或手动唤醒）。
@@ -29,13 +29,14 @@
 ![EXE in macOS](docs/images/exe-shelf.png)
 
 - **最适合的场景**：独立 / 同人 RPG（RPG Maker MV / MZ / XP / VX / VXAce）、视觉小说 / Galgame（TyranoBuilder、Ren'Py、Wolf RPG、吉里吉里等）、Unity 独立游戏，以及免安装绿色轻量 Windows 工具。
-- **智能双引擎（专治 RPG 卡顿与键盘失效）**：
-  - **NW.js / RPG Maker MV·MZ / TyranoBuilder / Construct 游戏**：自动识别真实标题与封面图标，默认路由至 **Apple Silicon 原生 ARM64 NW.js 引擎**（Metal 硬件加速 60 帧、静止 CPU `<1%`、原生中文与键盘响应）；右键菜单亦可随时切换回 Wine。
-  - **Unity / RPG Maker XP·VX·VXAce / Ren'Py / 常规 Win32**：通过 Wine Stable 11.0 + **DXVK-macOS**（DirectX 10/11 → Metal 3 + 异步着色器 + `esync`）运行；Unity 自动注入 `-force-d3d11`，经典 RPG Maker 自动解析 `Game.ini` 标题。
-- **免转区、防乱码与便捷排错**：
-  - 支持直接拖入 `.exe` / `.msi` / `.zip` 压缩包或整个游戏目录；`.zip` 自动按 UTF-8 → Shift-JIS (CP932) → GB18030 智能解码解压，避免日文路径乱码，并自动跳过卸载程序/崩溃汇报器锁定主 `.exe`。
-  - 自动识别日系 RPG 并匹配 `ja_JP.UTF-8`（Shift-JIS），也可在任意程序右键「**运行区域 (Locale)**」中手动切换简体中文 / 日文 / 繁体中文 / 英文；初始化时自动注册 `ArialUnicode.ttf` 与中日韩字体替换表。
-  - 8 秒内异常闪退会给出针对性诊断（缺失 VC++ 运行库、RPG Maker RTP 等）；`⋯ → 性能与兼容` 支持一键按需安装 **VC++ 运行库 (x64)**，右键支持查看日志与重命名（同步更新快捷方式）；所有程序关闭满 2 分钟自动退出 `wineserver`。
+- **三层原生优先路由（专治 RPG 卡顿、加壳闪退与输入失效）**：
+  - **NW.js / RPG Maker MV·MZ / TyranoBuilder / Construct 游戏**：自动识别真实标题与封面图标，默认路由至 **Apple Silicon 原生 ARM64 NW.js 引擎**（Metal 硬件加速 60 帧、静止 CPU `<1%`、原生中文与键盘响应）；右键菜单可随时切换回 Wine。
+  - **经典 RPG Maker XP / VX / VX Ace（RGSS1–3）**：默认路由至 **Apple Silicon 原生 Metal `mkxp-z` 引擎**（零 Wine、零 Rosetta 2、免疫 ASPack 加壳 `RGSS300.dll`、自动挂载 `Font/` 与中日文字体替换，存档原位保留），右键亦可随时切回 Wine 兼容模式。
+  - **Unity / Ren'Py / Wolf RPG / 常规 Win32**：通过 Wine Stable 11.0 + **DXVK-macOS**（DirectX 10/11 → Metal 3 + 异步着色器 + `esync`）运行，右键支持为任意程序开启 **APFS `clonefile` 零空间克隆独立 Wine 环境**。
+- **纯 Swift 零依赖解压、路径自愈与零僵尸进程**：
+  - 支持直接拖入 `.exe` / `.msi` / `.zip` 压缩包或整个游戏目录；内置基于 Apple `Compression` 框架的纯 Swift ZIP/ZIP64 解压器（不依赖 `python3` / Xcode CLT），自动按 UTF-8 → Shift-JIS (CP932) → GB18030 → Big5 解码并防 Zip-Slip 路径穿越。
+  - 自动保存 APFS inode Bookmark，即使改名或移动游戏目录也能自动找回（右键亦支持手动「重新定位程序文件…」）。
+  - 自动识别日系 RPG 并匹配 `ja_JP.UTF-8`（Shift-JIS），也可在任意程序右键「**运行区域 (Locale)**」手动切换；8 秒内异常闪退自动诊断，支持一键安装 **VC++ 运行库 (x64)**，退出与空闲休眠自动升级至 `wineserver -k9` 并配合零 CPU 崩溃看门狗，杜绝后台僵尸进程。
 - **兼容边界（坦诚说明）**：不适合微信/QQ/钉钉等带反作弊或驱动保护的国产桌面客户端、重度商业套件（Adobe / Office / CAD），以及带内核级反作弊或强依赖闭源 D3D12（苹果 D3DMetal 不可随开源项目分发）的 3A 大作。
 
 ---

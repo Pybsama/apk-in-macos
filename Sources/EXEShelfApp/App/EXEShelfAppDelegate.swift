@@ -1,118 +1,79 @@
 import AppKit
 import ShelfKit
-import SwiftUI
 import WineRuntime
 
 @MainActor
-public final class EXEShelfAppDelegate: NSObject, NSApplicationDelegate {
+public final class EXEShelfAppDelegate: ShelfHostAppDelegate {
     public let store = EXEShelfStore()
+    private let watchdog = ProcessWatchdog()
 
-    private var shelfWindowController: NSWindowController?
-    private var openedByExternalEvent = false
+    public override var urlScheme: String { "exeinmacos" }
+    public override var deepLinkQueryKeys: [String] { ["id", "app"] }
 
-    public func applicationWillFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+    public override func applicationDidFinishLaunching(_ notification: Notification) {
+        armWineWatchdog()
+        super.applicationDidFinishLaunching(notification)
     }
 
-    public func applicationDidFinishLaunching(_ notification: Notification) {
-        handleCLI()
-        if !openedByExternalEvent {
-            showShelfWindow()
-        }
-        NSApp.activate(ignoringOtherApps: true)
+    public override func makeShelfWindow() -> NSWindow {
+        ShelfWindowBuilder.makeShelfWindow(title: "EXE in macOS", rootView: EXEShelfView(store: store))
     }
 
-    public func application(_ application: NSApplication, open urls: [URL]) {
-        var files: [URL] = []
-        var links: [URL] = []
-
-        for u in urls {
-            if u.isFileURL, ArchiveAndFolderResolver.isSupportedDropURL(u) {
-                files.append(u)
-            } else if u.scheme?.lowercased() == "exeinmacos" {
-                links.append(u)
-            }
-        }
-
-        if !files.isEmpty {
-            openedByExternalEvent = true
-            showShelfWindow()
-            store.importSilently(urls: files)
-        }
-
-        for link in links {
-            openedByExternalEvent = true
-            let comps = URLComponents(url: link, resolvingAgainstBaseURL: false)
-            let appId = comps?.queryItems?.first(where: { $0.name == "id" || $0.name == "app" })?.value
-            if let appId, !appId.isEmpty {
-                Task { await store.openAppByDeepLink(appId) }
-            } else {
-                showShelfWindow()
-            }
-        }
+    public override func isSupportedFileURL(_ url: URL) -> Bool {
+        ArchiveAndFolderResolver.isSupportedDropURL(url)
     }
 
-    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showShelfWindow()
-        return true
+    public override func handleImportedFiles(_ urls: [URL]) {
+        store.importSilently(urls: urls)
     }
 
-    public func showShelfWindow() {
-        if let existing = shelfWindowController?.window {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+    public override func handleDeepLinkValue(_ value: String) {
+        Task { await store.openAppByDeepLink(value) }
+    }
+
+    public override func handleTermination() {
+        watchdog.disarm()
+        guard let paths = WineEngine.discoverWine(in: store.engine.runtimeDir) else { return }
+        var prefixes = [store.engine.prefixDir]
+        if let isolated = try? FileManager.default.contentsOfDirectory(
+            at: store.engine.isolatedPrefixesDir,
+            includingPropertiesForKeys: [.isDirectoryKey]
+        ) {
+            prefixes.append(contentsOf: isolated)
         }
-
-        let win = ShelfWindowBuilder.makeShelfWindow(
-            title: "EXE in macOS",
-            rootView: EXEShelfView(store: store)
-        )
-        let ctrl = NSWindowController(window: win)
-        self.shelfWindowController = ctrl
-        ctrl.showWindow(nil)
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    public func applicationWillTerminate(_ notification: Notification) {
-        if let paths = WineEngine.discoverWine(in: store.engine.runtimeDir) {
-            let p = Process()
-            #if arch(arm64)
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
-            p.arguments = ["-x86_64", paths.wineserverBinary, "-k"]
-            #else
-            p.executableURL = URL(fileURLWithPath: paths.wineserverBinary)
-            p.arguments = ["-k"]
-            #endif
+        for pfx in prefixes where FileManager.default.fileExists(atPath: pfx.appendingPathComponent("system.reg").path) {
             var env = ProcessInfo.processInfo.environment
-            env["WINEPREFIX"] = store.engine.prefixDir.path
-            p.environment = env
-            try? p.run()
-            p.waitUntilExit()
+            env["PATH"] = "\(paths.binDir):\(env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
+            env["WINEPREFIX"] = pfx.path
+            for (flag, limit) in [("-k", 1.8), ("-k9", 1.2)] {
+                #if arch(arm64)
+                ShellCommand.runSync("/usr/bin/arch", args: ["-x86_64", paths.wineserverBinary, flag], env: env, timeout: limit)
+                #else
+                ShellCommand.runSync(paths.wineserverBinary, args: [flag], env: env, timeout: limit)
+                #endif
+            }
         }
     }
 
-    private func handleCLI() {
-        let args = CommandLine.arguments
-        var i = 1
-        while i < args.count {
-            let a = args[i]
-            if a == "--open", i + 1 < args.count {
-                openedByExternalEvent = true
-                let appId = args[i + 1]
-                Task { await store.openAppByDeepLink(appId) }
-                i += 2
-                continue
-            } else {
-                let u = URL(fileURLWithPath: a)
-                if ArchiveAndFolderResolver.isSupportedDropURL(u) {
-                    openedByExternalEvent = true
-                    showShelfWindow()
-                    store.importSilently(urls: [u])
-                }
-            }
-            i += 1
-        }
+    private func armWineWatchdog() {
+        let ws = ShellCommand.shellQuote(
+            store.engine.runtimeDir.appendingPathComponent("Wine Stable.app/Contents/Resources/wine/bin/wineserver").path
+        )
+        let pfx = ShellCommand.shellQuote(store.engine.prefixDir.path)
+        let isoDir = ShellCommand.shellQuote(store.engine.isolatedPrefixesDir.path)
+        #if arch(arm64)
+        let prefixCmd = "/usr/bin/arch -x86_64"
+        #else
+        let prefixCmd = ""
+        #endif
+        let script = """
+        WS=\(ws)
+        [ -x "$WS" ] || exit 0
+        for d in \(pfx) \(isoDir)/*; do
+          [ -f "$d/system.reg" ] || continue
+          WINEPREFIX="$d" \(prefixCmd) "$WS" -k9 >/dev/null 2>&1 || true
+        done
+        """
+        watchdog.arm(onCrashScript: script)
     }
 }

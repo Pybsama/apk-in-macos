@@ -79,6 +79,7 @@ public enum WineRuntimeError: LocalizedError {
     case rosettaRequired
     case wineNotFound
     case nwjsNotFound
+    case mkxpzNotFound
     case downloadFailed(String)
     case checksumMismatch
     case extractionFailed(String)
@@ -99,6 +100,8 @@ public enum WineRuntimeError: LocalizedError {
             return L10n.t("未找到可用的 Wine 运行时", "Wine runtime could not be found")
         case .nwjsNotFound:
             return L10n.t("未找到原生 NW.js 运行时", "Native NW.js runtime could not be found")
+        case .mkxpzNotFound:
+            return L10n.t("未找到原生 mkxp-z（RPG Maker）运行时", "Native mkxp-z (RPG Maker) runtime could not be found")
         case .downloadFailed(let msg):
             return L10n.t("下载运行时失败：\(msg)", "Failed to download runtime: \(msg)")
         case .checksumMismatch:

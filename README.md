@@ -13,7 +13,7 @@ A minimalist, warm-parchment Android app shelf for **Apple Silicon (ARM64) Macs*
 ## Key Features
 
 - **Zero-Popup Drop & Run**: Drag `.apk` / `.xapk` / `.apkm` files onto the shelf. It extracts the real app icon and label inline, brings up the isolated Android 15 ARM64 runtime quietly, creates a standalone `.app` shortcut (also launchable via `apkinmacos://open?pkg=`), and opens right away.
-- **Independent Resizable Retina Windows**: Each Android app runs inside its own `VirtualDisplay` and hardware-accelerated H.264 stream — run multiple apps side by side, resize freely, scroll with trackpad, type, and paste with `⌘V`.
+- **Independent Resizable Retina Windows + Native macOS IME**: Each Android app runs inside its own `VirtualDisplay` and zero-copy hardware H.264 stream — run multiple apps side by side, resize freely, scroll with trackpad, type Chinese/Japanese/Emoji directly with native macOS IME (`NSTextInputClient`), and paste with `⌘V`.
 - **`.xapk` & `.apkm` Split-APK + `.obb` Support**: Unpacks bundles automatically, filters compatible `arm64-v8a` splits, installs via `adb install-multiple`, and pushes `.obb` payloads to `/sdcard/Android/obb/`.
 - **Drop Files Directly into App Windows**: Drag images, PDFs, or archives into any running Android window to push them straight into `/sdcard/Download/` with a media-scanner broadcast.
 - **Lightweight Background Policy**: Defaults to `3 GB` RAM and disables unneeded preinstalled Google background apps (preserving Play Services, keyboard, and WebView). Lowers emulator priority after 30s with no open windows and saves a snapshot + sleeps after 5 idle minutes (`⋯ → Performance` lets you customize or wake anytime).
@@ -29,13 +29,15 @@ Built in the same repository on top of `ShelfKit`, `EXE in macOS` (`dist/EXEInMa
 ![EXE in macOS](docs/images/exe-shelf-en.png)
 
 - **Best Fit**: Indie / doujin RPGs (RPG Maker MV / MZ / XP / VX / VXAce), visual novels (TyranoBuilder, Ren'Py, Wolf RPG, Kirikiri, etc.), Unity indie games, and portable lightweight Windows utilities.
-- **Dual-Engine Routing (Built to Eliminate Lag & Input Issues)**:
+- **Three-Tier Native-First Routing (Built to Eliminate Lag, Crashes & Input Issues)**:
   - **NW.js / RPG Maker MV·MZ / TyranoBuilder / Construct**: Automatically extracts cover art and game titles and routes to **native Apple Silicon ARM64 NW.js** (60 FPS Metal GPU rendering, `<1%` idle CPU, native CJK rendering, and native keyboard input), with a right-click toggle to switch back to Wine anytime.
-  - **Unity / Classic RPG Maker XP·VX·VXAce / Ren'Py / Win32**: Runs via Wine Stable 11.0 + **DXVK-macOS** (DirectX 10/11 → Metal 3, async shaders, `esync`), auto-injecting `-force-d3d11` for Unity and reading `Game.ini` titles for classic RPG Maker.
-- **Locale Switcher, Smart ZIP Decoding & Crash Diagnostics**:
-  - Drop `.exe`, `.msi`, `.zip`, or whole game folders. `.zip` extraction decodes UTF-8 → Shift-JIS (CP932) → GB18030 automatically to prevent mojibake paths and skips uninstallers/crash handlers to find the primary `.exe`.
+  - **Classic RPG Maker XP / VX / VX Ace (RGSS1–3)**: Routes automatically to **native Apple Silicon Metal `mkxp-z`** (zero Wine, zero Rosetta 2, immune to ASPack-packed `RGSS300.dll`, automatic `Font/` & CJK font substitution), while preserving saves directly in the original game folder and allowing right-click fallback to Wine.
+  - **Unity / Ren'Py / Wolf RPG / General Win32**: Runs via Wine Stable 11.0 + **DXVK-macOS** (DirectX 10/11 → Metal 3, async shaders, `esync`), with optional **zero-space APFS `clonefile` isolated per-game Wine bottles** from the right-click menu.
+- **Zero-Dependency ZIP Decoding, Self-Healing Paths & Crash-Proof Cleanup**:
+  - Drop `.exe`, `.msi`, `.zip`, or whole game folders. Pure-Swift ZIP/ZIP64 extraction (using Apple's `Compression` framework — no `python3` or Xcode CLT required) decodes UTF-8 → Shift-JIS (CP932) → GB18030 → Big5 automatically with Zip-Slip protection.
+  - Stores APFS inode bookmarks so renamed or moved game folders auto-heal on launch (plus a right-click **Locate Executable…** option).
   - Auto-selects `ja_JP.UTF-8` (Shift-JIS) for Japanese RPGs or lets you switch any Wine app between Simplified Chinese, Japanese, Traditional Chinese, and English from the right-click **Locale** menu, backed by `ArialUnicode.ttf` font linking.
-  - Diagnoses quick crashes (missing VC++ Runtime, missing RPG Maker RTP, unsupported DX12), installs Microsoft **VC++ Redistributable (x64)** on demand via `⋯ → Performance & Compatibility`, supports right-click renaming & log inspection, and stops `wineserver` automatically after 2 idle minutes.
+  - Diagnoses quick crashes (missing VC++ Runtime, missing RPG Maker RTP, unsupported DX12), installs Microsoft **VC++ Redistributable (x64)** on demand via `⋯ → Performance & Compatibility`, escalates idle/exit cleanup to `wineserver -k9`, and runs a zero-CPU kernel-pipe crash watchdog so daemons never linger.
 - **Compatibility Boundaries**: Not intended for kernel anti-cheat/driver-protected desktop messengers (WeChat/QQ/DingTalk), heavy commercial suites (Adobe / Office / CAD), or heavy DirectX 12 AAA games (Apple's D3DMetal cannot be redistributed with open-source software).
 
 ---

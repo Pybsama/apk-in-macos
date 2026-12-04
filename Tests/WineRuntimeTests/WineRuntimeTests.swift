@@ -186,7 +186,7 @@ import WineRuntime
     try Data("[Game]\r\nRTP=RPGVXAce\r\nTitle=勇者の冒険\r\n".utf8).write(to: vxDir.appendingPathComponent("Game.ini"))
 
     let vxInfo = PEInspector.inspect(path: vxExe.path, iconCacheDir: nil)
-    #expect(vxInfo.recommendedBackend == .wine)
+    #expect(vxInfo.recommendedBackend == .nativeMKXPZ)
     #expect(vxInfo.displayName == "勇者の冒険")
     #expect(vxInfo.recommendedLocale == .jaJP)
 
@@ -423,6 +423,133 @@ import WineRuntime
     // Original Game.ini remains untouched
     let untouchedIni = try String(contentsOf: gameDir.appendingPathComponent("Game.ini"), encoding: .utf8)
     #expect(untouchedIni == origIni)
+}
+
+@Test func archiveResolverExtractsDeflateCompressedShiftJISZipWithoutPython() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("zip-deflate-\(UUID().uuidString)", isDirectory: true)
+    let destRoot = root.appendingPathComponent("out", isDirectory: true)
+    let zipURL = root.appendingPathComponent("deflate.zip")
+    defer { try? fm.removeItem(at: root) }
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let payloadText = String(repeating: "RPG Maker Shift-JIS Deflate Payload 0123456789\n", count: 4000)
+    let pyMakeDeflateZip = """
+    import io, sys, zipfile
+    zip_path, text = sys.argv[1], sys.argv[2]
+    sjis_folder = '勇者の塔'.encode('cp932')
+    placeholder = b'B' * len(sjis_folder)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{placeholder.decode('ascii')}/data/dialogue.txt", text.encode('utf-8'))
+        zf.writestr(f"{placeholder.decode('ascii')}/empty.dat", b"")
+    raw_zip = buf.getvalue().replace(placeholder + b'/', sjis_folder + b'/')
+    with open(zip_path, 'wb') as f:
+        f.write(raw_zip)
+    """
+    let mkRes = try await ShellCommand.run("/usr/bin/python3", args: ["-c", pyMakeDeflateZip, zipURL.path, payloadText], timeout: 20)
+    #expect(mkRes.ok)
+
+    let extracted = try await ArchiveAndFolderResolver.extractZipWithSmartEncoding(zipURL: zipURL, into: destRoot)
+    #expect(extracted.lastPathComponent == "勇者の塔")
+    let outText = try String(contentsOf: extracted.appendingPathComponent("data/dialogue.txt"), encoding: .utf8)
+    #expect(outText == payloadText)
+    let emptyData = try Data(contentsOf: extracted.appendingPathComponent("empty.dat"))
+    #expect(emptyData.isEmpty)
+}
+
+@Test func peInspectorHeaderOnlyScanUsesZeroCopyMmapOnLargeExecutable() throws {
+    let fm = FileManager.default
+    let exeURL = fm.temporaryDirectory.appendingPathComponent("large-pe-\(UUID().uuidString).exe")
+    defer { try? fm.removeItem(at: exeURL) }
+
+    // Create a 32 MB sparse PE64 file (header at byte 0, trailing byte at 32 MB)
+    let header = makeSyntheticPE64(machine: 0x8664, subsystem: 2)
+    fm.createFile(atPath: exeURL.path, contents: header)
+    let fh = try FileHandle(forWritingTo: exeURL)
+    try fh.seek(toOffset: 32 * 1024 * 1024 - 1)
+    try fh.write(contentsOf: Data([0xAA]))
+    try fh.close()
+
+    let start = CFAbsoluteTimeGetCurrent()
+    let info = PEInspector.inspect(path: exeURL.path, iconCacheDir: nil, extractResources: false)
+    let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+    #expect(info.architecture == "x86_64")
+    #expect(info.isConsoleSubsystem == false)
+    #expect(info.incompatibilityReason == nil)
+    #expect(elapsedMs < 100.0)
+}
+
+@Test func wineEnginePreparesMKXPZBundleWithAPFSCloneAndFontRTP() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("mkxpz-unit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // Fake Z-universal.app template
+    let templateApp = root.appendingPathComponent("runtime/Z-universal.app", isDirectory: true)
+    let macDir = templateApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+    try fm.createDirectory(at: macDir, withIntermediateDirectories: true)
+    let fakeBin = macDir.appendingPathComponent("Z-universal")
+    try "#!/bin/sh\nexit 0\n".write(to: fakeBin, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+    // Game directory mirroring BLACK SOULS 1 (`Font/` singular + `Game.ini`)
+    let gameDir = root.appendingPathComponent("BS1", isDirectory: true)
+    try fm.createDirectory(at: gameDir.appendingPathComponent("Font", isDirectory: true), withIntermediateDirectories: true)
+    try Data("font".utf8).write(to: gameDir.appendingPathComponent("Font/demo.ttf"))
+    try "[Game]\r\nLibrary=System\\RGSS300.dll\r\nScripts=Data\\Scripts.rvdata2\r\nTitle=BLACK SOULS\r\n"
+        .write(to: gameDir.appendingPathComponent("Game.ini"), atomically: true, encoding: .utf8)
+
+    #expect(WineEngine.detectRGSSVersion(in: gameDir) == 3)
+
+    let wrappers = root.appendingPathComponent("mkxpz-wrappers", isDirectory: true)
+    let binURL = try WineEngine.prepareMKXPZLaunchBundle(
+        workDir: gameDir, appID: "bs1-native", appName: "BLACK SOULS",
+        mkxpzApp: templateApp, wrappersRoot: wrappers, soundfontPath: "/tmp/GMGSx.SF2"
+    )
+    #expect(fm.isExecutableFile(atPath: binURL.path))
+    // Original game directory must remain untouched (no Fonts symlink injected there)
+    #expect(!fm.fileExists(atPath: gameDir.appendingPathComponent("Fonts").path))
+
+    let confURL = wrappers.appendingPathComponent("bs1-native/Z-universal.app/Contents/Game/mkxp.json")
+    let confObj = try #require(JSONSerialization.jsonObject(with: try Data(contentsOf: confURL)) as? [String: Any])
+    #expect(confObj["gameFolder"] as? String == gameDir.path)
+    #expect(confObj["rgssVersion"] as? Int == 3)
+    #expect(confObj["preferMetalRenderer"] as? Bool == true)
+    #expect(confObj["midiSoundFont"] as? String == "/tmp/GMGSx.SF2")
+    let rtp = try #require(confObj["RTP"] as? [String])
+    #expect(rtp.count == 1)
+    #expect(fm.fileExists(atPath: URL(fileURLWithPath: rtp[0]).appendingPathComponent("Fonts/demo.ttf").path))
+}
+
+@Test func wineEngineSelfHealsRenamedGameFolderViaAPFSBookmarkAndClonesIsolatedBottle() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("apfs-heal-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Bookmark self-healing across folder rename
+    let oldFolder = root.appendingPathComponent("OldNameGame", isDirectory: true)
+    try fm.createDirectory(at: oldFolder, withIntermediateDirectories: true)
+    let oldExe = oldFolder.appendingPathComponent("Game.exe")
+    try makeSyntheticPE64(machine: 0x8664, subsystem: 2).write(to: oldExe)
+
+    let bookmark = try #require(WineEngine.makeBookmark(forPath: oldExe.path))
+    let newFolder = root.appendingPathComponent("RenamedGame", isDirectory: true)
+    try fm.moveItem(at: oldFolder, to: newFolder)
+    #expect(!fm.fileExists(atPath: oldExe.path))
+
+    let resolved = try #require(WineEngine.resolveBookmark(bookmark))
+    #expect(resolved.url.standardizedFileURL.path == newFolder.appendingPathComponent("Game.exe").standardizedFileURL.path)
+
+    // 2. APFS COW isolated bottle clone
+    let engine = WineEngine(dataRoot: root.appendingPathComponent("engine-data", isDirectory: true))
+    try await engine.ensureFolders()
+    try "reg".write(to: engine.prefixDir.appendingPathComponent("system.reg"), atomically: true, encoding: .utf8)
+
+    let item = WindowsAppItem(id: "iso-test", appName: "IsoTest", executablePath: resolved.url.path, isolatedBottle: true)
+    let activePrefix = try await engine.ensureEffectivePrefix(for: item)
+    #expect(activePrefix != engine.prefixDir)
+    #expect(fm.fileExists(atPath: activePrefix.appendingPathComponent("system.reg").path))
 }
 
 private func makeSyntheticPEWithSection(name: String) -> Data {

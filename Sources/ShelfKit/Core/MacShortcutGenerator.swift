@@ -83,8 +83,8 @@ public enum MacShortcutGenerator {
         let script = """
         #!/bin/bash
         set -euo pipefail
-        HOST_APP=\(shellQuote(hostAppPath))
-        LINK=\(shellQuote(spec.deepLinkURL))
+        HOST_APP=\(ShellCommand.shellQuote(hostAppPath))
+        LINK=\(ShellCommand.shellQuote(spec.deepLinkURL))
         if [[ -d "$HOST_APP" ]]; then
           /usr/bin/open -a "$HOST_APP" "$LINK"
         else
@@ -101,9 +101,5 @@ public enum MacShortcutGenerator {
             _ = try? await ShellCommand.run(lsreg, args: ["-f", appURL.path], timeout: 10)
         }
         return appURL
-    }
-
-    private static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

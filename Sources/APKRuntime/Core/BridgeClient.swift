@@ -35,36 +35,32 @@ public final class BridgeClient: @unchecked Sendable {
     private static let version: UInt8 = 1
 
     private enum S2C: UInt8 {
-        case ready = 0x01
-        case codecConfig = 0x02
-        case videoFrame = 0x03
-        case resized = 0x04
-        case error = 0x05
+        case ready = 0x01, codecConfig = 0x02, videoFrame = 0x03, resized = 0x04, error = 0x05
     }
 
     private enum C2S: UInt8 {
-        case touch = 0x10
-        case scroll = 0x11
-        case key = 0x12
-        case text = 0x13
-        case resize = 0x14
-        case syncFrame = 0x15
-        case clipboard = 0x16
-        case close = 0x17
+        case touch = 0x10, scroll = 0x11, key = 0x12, text = 0x13
+        case resize = 0x14, syncFrame = 0x15, clipboard = 0x16, close = 0x17
     }
 
     public weak var delegate: BridgeClientDelegate?
 
     private let host: String
     private let port: UInt16
-    private let ioLock = NSLock()
+    private let stateLock = NSLock()
+    /// Strictly serial send queue so touchDown/touchMove/touchUp and keyDown/keyUp never reorder on the wire.
+    private let sendQueue = DispatchQueue(label: "dev.apkinmacos.bridge.send", qos: .userInteractive)
     private var fd: Int32 = -1
     private var closed = false
     private var readerThread: Thread?
 
-    public private(set) var displayId: Int32 = -1
-    public private(set) var width: Int32 = 0
-    public private(set) var height: Int32 = 0
+    private var _displayId: Int32 = -1
+    private var _width: Int32 = 0
+    private var _height: Int32 = 0
+
+    public var displayId: Int32 { stateLock.withLock { _displayId } }
+    public var width: Int32 { stateLock.withLock { _width } }
+    public var height: Int32 { stateLock.withLock { _height } }
 
     public init(host: String = "127.0.0.1", port: UInt16 = 15576) {
         self.host = host
@@ -78,10 +74,10 @@ public final class BridgeClient: @unchecked Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let sock = try self.dial(host: self.host, port: self.port)
-                    self.ioLock.lock()
-                    self.fd = sock
-                    self.closed = false
-                    self.ioLock.unlock()
+                    self.stateLock.withLock {
+                        self.fd = sock
+                        self.closed = false
+                    }
 
                     var hello = Data(capacity: 26)
                     self.putBE(Self.magic, into: &hello)
@@ -107,9 +103,11 @@ public final class BridgeClient: @unchecked Sendable {
                     let dId = self.int32BE(body, 0)
                     let w = self.int32BE(body, 4)
                     let h = self.int32BE(body, 8)
-                    self.displayId = dId
-                    self.width = w
-                    self.height = h
+                    self.stateLock.withLock {
+                        self._displayId = dId
+                        self._width = w
+                        self._height = h
+                    }
 
                     let t = Thread { [weak self] in self?.readLoop(fd: sock) }
                     t.name = "BridgeReader-\(dId)"
@@ -182,23 +180,23 @@ public final class BridgeClient: @unchecked Sendable {
     }
 
     public func disconnect() {
-        ioLock.lock()
-        if closed {
-            ioLock.unlock()
-            return
+        let sock: Int32 = stateLock.withLock {
+            if closed { return -1 }
+            closed = true
+            let s = fd
+            fd = -1
+            return s
         }
-        closed = true
-        let sock = fd
-        fd = -1
-        if sock >= 0 {
+        guard sock >= 0 else { return }
+        sendQueue.async {
             var bye = Data(capacity: 5)
             bye.append(C2S.close.rawValue)
-            putBE(Int32(0), into: &bye)
-            _ = try? sendAll(fd: sock, data: bye)
+            var zero: Int32 = 0
+            withUnsafeBytes(of: &zero) { bye.append(contentsOf: $0) }
+            _ = try? self.sendAll(fd: sock, data: bye)
             Darwin.shutdown(sock, SHUT_RDWR)
             Darwin.close(sock)
         }
-        ioLock.unlock()
     }
 
     private func enqueue(_ cmd: C2S, payload: Data) {
@@ -207,20 +205,18 @@ public final class BridgeClient: @unchecked Sendable {
         putBE(Int32(payload.count), into: &pkt)
         pkt.append(payload)
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        sendQueue.async { [weak self] in
             guard let self else { return }
-            self.ioLock.lock()
-            let sock = self.fd
-            if !self.closed && sock >= 0 {
+            let sock: Int32 = self.stateLock.withLock { self.closed ? -1 : self.fd }
+            if sock >= 0 {
                 _ = try? self.sendAll(fd: sock, data: pkt)
             }
-            self.ioLock.unlock()
         }
     }
 
     private func readLoop(fd: Int32) {
         var err: Error?
-        while true {
+        packetLoop: while true {
             do {
                 let (kind, body) = try recvPacket(fd: fd)
                 switch kind {
@@ -230,26 +226,25 @@ public final class BridgeClient: @unchecked Sendable {
                     guard body.count > 12 else { continue }
                     let flags = int32BE(body, 0)
                     let pts = int64BE(body, 4)
-                    delegate?.bridge(self, didReceiveFrame: body.subdata(in: 12..<body.count), ptsUs: pts, isKeyframe: (flags & 1) != 0)
+                    // Zero-copy Data slice (avoid copying H.264 payload 60x/sec)
+                    let frameSlice = body[body.index(body.startIndex, offsetBy: 12)...]
+                    delegate?.bridge(self, didReceiveFrame: frameSlice, ptsUs: pts, isKeyframe: (flags & 1) != 0)
                 case S2C.resized.rawValue:
                     guard body.count >= 8 else { continue }
                     let w = int32BE(body, 0)
                     let h = int32BE(body, 4)
-                    self.width = w
-                    self.height = h
+                    stateLock.withLock { self._width = w; self._height = h }
                     delegate?.bridge(self, didResize: w, height: h)
                 case S2C.error.rawValue:
                     err = BridgeError.remoteError(String(data: body, encoding: .utf8) ?? "Error")
-                    break
+                    break packetLoop
                 default:
                     break
                 }
             } catch {
-                ioLock.lock()
-                let intentional = closed
-                ioLock.unlock()
+                let intentional = stateLock.withLock { closed }
                 if !intentional { err = error }
-                break
+                break packetLoop
             }
         }
         disconnect()
@@ -297,31 +292,34 @@ public final class BridgeClient: @unchecked Sendable {
         }
     }
 
-    private func recvExact(fd: Int32, count: Int) throws -> Data {
-        guard count > 0 else { return Data() }
-        var buf = Data(count: count)
-        try buf.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var off = 0
-            while off < count {
-                let n = Darwin.recv(fd, base.advanced(by: off), count - off, 0)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    throw BridgeError.closed
-                }
-                off += n
+    private func recvExactBytes(fd: Int32, into ptr: UnsafeMutableRawPointer, count: Int) throws {
+        var off = 0
+        while off < count {
+            let n = Darwin.recv(fd, ptr.advanced(by: off), count - off, 0)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                throw BridgeError.closed
             }
+            off += n
         }
-        return buf
     }
 
     private func recvPacket(fd: Int32) throws -> (UInt8, Data) {
-        let hdr = try recvExact(fd: fd, count: 5)
-        let len = Int(int32BE(hdr, 1))
+        var hdr = (UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+        try withUnsafeMutableBytes(of: &hdr) { raw in
+            try recvExactBytes(fd: fd, into: raw.baseAddress!, count: 5)
+        }
+        let kind = hdr.0
+        let len = Int(Int32(bitPattern: (UInt32(hdr.1) << 24) | (UInt32(hdr.2) << 16) | (UInt32(hdr.3) << 8) | UInt32(hdr.4)))
         guard len >= 0 && len <= 32 * 1024 * 1024 else {
             throw BridgeError.handshakeFailed("Bad length \(len)")
         }
-        return (hdr[0], try recvExact(fd: fd, count: len))
+        guard len > 0 else { return (kind, Data()) }
+        var buf = Data(count: len)
+        try buf.withUnsafeMutableBytes { raw in
+            try recvExactBytes(fd: fd, into: raw.baseAddress!, count: len)
+        }
+        return (kind, buf)
     }
 
     private func putBE<T: FixedWidthInteger>(_ val: T, into data: inout Data) {
@@ -330,13 +328,15 @@ public final class BridgeClient: @unchecked Sendable {
     }
 
     private func int32BE(_ d: Data, _ o: Int) -> Int32 {
-        let v = (UInt32(d[o]) << 24) | (UInt32(d[o + 1]) << 16) | (UInt32(d[o + 2]) << 8) | UInt32(d[o + 3])
+        let base = d.startIndex + o
+        let v = (UInt32(d[base]) << 24) | (UInt32(d[base + 1]) << 16) | (UInt32(d[base + 2]) << 8) | UInt32(d[base + 3])
         return Int32(bitPattern: v)
     }
 
     private func int64BE(_ d: Data, _ o: Int) -> Int64 {
+        let base = d.startIndex + o
         var v: UInt64 = 0
-        for i in 0..<8 { v = (v << 8) | UInt64(d[o + i]) }
+        for i in 0..<8 { v = (v << 8) | UInt64(d[base + i]) }
         return Int64(bitPattern: v)
     }
 }

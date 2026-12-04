@@ -6,22 +6,42 @@ struct ShelfView: View {
     @Bindable var store: ShelfStore
     @State private var dragHovering = false
 
-    private let grid = [
-        GridItem(.adaptive(minimum: 112, maximum: 124), spacing: 14)
-    ]
+    private let grid = [GridItem(.adaptive(minimum: 112, maximum: 124), spacing: 14)]
 
     var body: some View {
         ZStack {
             ParchmentBackdrop()
 
             VStack(spacing: 0) {
-                topStrip
+                ShelfTopStrip(
+                    isTransitioning: store.sandboxState.isTransitioning,
+                    dotColor: dotColor,
+                    statusText: statusWord,
+                    addHelp: tr("添加并安装 APK (⌘O)", "Add and install APK (⌘O)"),
+                    onAdd: { store.pickAndInstallAPKs() }
+                ) {
+                    Button(tr("打开独立快捷方式目录", "Open Shortcuts Folder")) { store.openShortcutsFolder() }
+                    Button(tr("打开 Android 主屏幕", "Open Android Home Screen")) { Task { await store.openMainScreen() } }
+                    Divider()
+                    performanceMenu
+                    Divider()
+                    if store.sandboxState.isReady {
+                        Button(tr("停止后台 Android 环境", "Stop Android Environment")) { Task { await store.sleepSandbox() } }
+                    } else if !store.sandboxState.isTransitioning {
+                        Button(tr("预热后台 Android 环境", "Warm Up Android Environment")) { Task { try? await store.ensureSandboxReady() } }
+                    }
+                }
+
                 shelfBody
-                bottomWhisper
+
+                Text(tr("拖入 .apk 静默安装并打开 · 右键图标管理快捷方式或卸载", "Drop an .apk to install and open · Right-click an icon to manage"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(IvoryTheme.inkFaint)
+                    .padding(.vertical, 12)
             }
 
             if dragHovering {
-                dropCurtain
+                ShelfDropCurtain(text: tr("松开即自动安装并打开", "Release to install and open"))
             }
 
             if let notice = store.notice {
@@ -32,84 +52,14 @@ struct ShelfView: View {
         .animation(.easeOut(duration: 0.16), value: dragHovering)
         .animation(.easeInOut(duration: 0.20), value: store.notice)
         .onDrop(of: [.fileURL], isTargeted: $dragHovering) { providers in
-            acceptDrop(providers)
+            DropURLHelper.acceptFileDrops(
+                providers,
+                accepts: { APKParser.supportedExtensions.contains($0.pathExtension.lowercased()) },
+                onAccept: { store.installSilently(urls: [$0]) }
+            )
         }
     }
 
-    // MARK: - Minimal Top Strip
-
-    private var topStrip: some View {
-        HStack(spacing: 10) {
-            // Subtle ambient status aligned cleanly next to / below traffic lights
-            HStack(spacing: 6) {
-                if store.sandboxState.isTransitioning {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.68)
-                } else {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 6, height: 6)
-                }
-                Text(statusWord)
-                    .font(.system(size: 12))
-                    .foregroundStyle(IvoryTheme.inkMuted)
-            }
-
-            Spacer()
-
-            languagePicker
-
-            Button {
-                store.pickAndInstallAPKs()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(IvoryTheme.ink)
-                    .frame(width: 28, height: 28)
-                    .background(IvoryTheme.paper, in: Circle())
-                    .overlay(Circle().strokeBorder(IvoryTheme.hairline, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("o", modifiers: .command)
-            .help(tr("添加并安装 APK (⌘O)", "Add and install APK (⌘O)"))
-
-            Menu {
-                Button(tr("打开独立快捷方式目录", "Open Shortcuts Folder")) {
-                    store.openShortcutsFolder()
-                }
-                Button(tr("打开 Android 主屏幕", "Open Android Home Screen")) {
-                    Task { await store.openMainScreen() }
-                }
-                Divider()
-                performanceMenu
-                Divider()
-                if store.sandboxState.isReady {
-                    Button(tr("停止后台 Android 环境", "Stop Android Environment")) {
-                        Task { await store.sleepSandbox() }
-                    }
-                } else if !store.sandboxState.isTransitioning {
-                    Button(tr("预热后台 Android 环境", "Warm Up Android Environment")) {
-                        Task { try? await store.ensureSandboxReady() }
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(IvoryTheme.inkMuted)
-                    .frame(width: 28, height: 28)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(tr("更多", "More"))
-        }
-        .padding(.horizontal, 24)
-        .padding(.top, 34)
-        .padding(.bottom, 10)
-    }
-
-    /// Resource switches. Defaults are light; anyone can turn them back off.
     private var performanceMenu: some View {
         @Bindable var prefs = RuntimePreferences.shared
         return Menu(tr("性能与资源", "Performance")) {
@@ -136,10 +86,6 @@ struct ShelfView: View {
         }
     }
 
-    private var languagePicker: some View {
-        LanguageToggle()
-    }
-
     private var dotColor: Color {
         switch store.sandboxState {
         case .ready: return IvoryTheme.sage
@@ -164,18 +110,33 @@ struct ShelfView: View {
         }
     }
 
-    // MARK: - Pure App Shelf
-
     @ViewBuilder
     private var shelfBody: some View {
         if store.apps.isEmpty && store.installingTiles.isEmpty {
-            emptyDesk
+            VStack(spacing: 18) {
+                Spacer()
+                if let sdkErr = store.sdkMissingMessage {
+                    sdkGuideCard(sdkErr)
+                } else {
+                    ShelfEmptyCard(
+                        title: tr("拖入 APK 直接运行", "Drop an APK to run it"),
+                        subtitle: tr("支持 .apk / .xapk / .apkm，打开独立窗口并生成 Mac 快捷方式", "Supports .apk / .xapk / .apkm with Mac shortcuts"),
+                        buttonTitle: tr("选择 APK", "Choose APK"),
+                        onButton: { store.pickAndInstallAPKs() }
+                    ) {
+                        AndroidMascotIcon(tint: IvoryTheme.warmGold)
+                            .frame(width: 32, height: 32)
+                            .frame(width: 62, height: 62)
+                            .background(IvoryTheme.warmGoldSoft, in: Circle())
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 24)
         } else {
             ScrollView {
                 LazyVGrid(columns: grid, spacing: 18) {
-                    ForEach(store.installingTiles) { tile in
-                        InstallingTileView(tile: tile)
-                    }
+                    ForEach(store.installingTiles) { InstallingTileView(tile: $0) }
                     ForEach(store.apps) { item in
                         AppTileView(
                             item: item,
@@ -192,52 +153,6 @@ struct ShelfView: View {
                 .padding(.vertical, 14)
             }
         }
-    }
-
-    private var emptyDesk: some View {
-        VStack(spacing: 18) {
-            Spacer()
-
-            if let sdkErr = store.sdkMissingMessage {
-                sdkGuideCard(sdkErr)
-            } else {
-                VStack(spacing: 14) {
-                    AndroidMascotIcon(tint: IvoryTheme.warmGold)
-                        .frame(width: 32, height: 32)
-                        .frame(width: 62, height: 62)
-                        .background(IvoryTheme.warmGoldSoft, in: Circle())
-
-                    VStack(spacing: 5) {
-                        Text(tr("拖入 APK 直接运行", "Drop an APK to run it"))
-                            .font(.system(size: 18, weight: .medium, design: .serif))
-                            .foregroundStyle(IvoryTheme.ink)
-                        Text(tr("支持 .apk / .xapk / .apkm，打开独立窗口并生成 Mac 快捷方式", "Supports .apk / .xapk / .apkm with Mac shortcuts"))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(IvoryTheme.inkMuted)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                    }
-
-                    Button(tr("选择 APK", "Choose APK")) {
-                        store.pickAndInstallAPKs()
-                    }
-                    .buttonStyle(IvoryPillButtonStyle())
-                    .padding(.top, 4)
-                }
-                .padding(.horizontal, 42)
-                .padding(.vertical, 36)
-                .frame(maxWidth: 400)
-                .background(IvoryTheme.paper, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(IvoryTheme.hairlineStrong, style: StrokeStyle(lineWidth: 1.2, dash: [6, 5]))
-                )
-            }
-
-            Spacer()
-        }
-        .padding(.horizontal, 24)
     }
 
     private func sdkGuideCard(_ message: String) -> some View {
@@ -293,56 +208,7 @@ struct ShelfView: View {
         .padding(.vertical, 28)
         .frame(maxWidth: 500)
         .background(IvoryTheme.paper, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(IvoryTheme.hairlineStrong, lineWidth: 1)
-        )
-    }
-
-    private var bottomWhisper: some View {
-        Text(tr("拖入 .apk 静默安装并打开 · 右键图标管理快捷方式或卸载", "Drop an .apk to install and open · Right-click an icon to manage"))
-            .font(.system(size: 11))
-            .foregroundStyle(IvoryTheme.inkFaint)
-            .padding(.vertical, 12)
-    }
-
-    private var dropCurtain: some View {
-        ZStack {
-            IvoryTheme.canvas.opacity(0.94)
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(IvoryTheme.warmGold, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                .padding(22)
-            VStack(spacing: 8) {
-                Image(systemName: "plus.circle")
-                    .font(.system(size: 34, weight: .light))
-                    .foregroundStyle(IvoryTheme.warmGold)
-                Text(tr("松开即自动安装并打开", "Release to install and open"))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(IvoryTheme.ink)
-            }
-        }
-        .ignoresSafeArea()
-    }
-
-    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
-        var matched = false
-        for p in providers where p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            matched = true
-            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                let url: URL?
-                if let data = item as? Data {
-                    url = URL(dataRepresentation: data, relativeTo: nil)
-                } else {
-                    url = item as? URL
-                }
-                if let url, APKParser.supportedExtensions.contains(url.pathExtension.lowercased()) {
-                    Task { @MainActor in
-                        store.installSilently(urls: [url])
-                    }
-                }
-            }
-        }
-        return matched
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(IvoryTheme.hairlineStrong, lineWidth: 1))
     }
 }
 
@@ -355,56 +221,25 @@ private struct AndroidMascotIcon: View {
             let s = min(size.width, size.height) / 100.0
             let ox = (size.width - 100.0 * s) / 2.0
             let oy = (size.height - 100.0 * s) / 2.0
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: ox + x * s, y: oy + y * s)
-            }
-            func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
-                CGRect(x: ox + x * s, y: oy + y * s, width: w * s, height: h * s)
-            }
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+            func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect { CGRect(x: ox + x * s, y: oy + y * s, width: w * s, height: h * s) }
 
-            let baseY: CGFloat = 74.0
-            let domeR: CGFloat = 35.0
-            let cornerR: CGFloat = 4.5
-            let cornerDX: CGFloat = 30.166
-            let alphaDeg: Double = 8.485
+            let baseY: CGFloat = 74.0, domeR: CGFloat = 35.0, cornerR: CGFloat = 4.5, cornerDX: CGFloat = 30.166, alphaDeg: Double = 8.485
             let stroke = StrokeStyle(lineWidth: 5.8 * s, lineCap: .round, lineJoin: .round)
 
-            // Antennae
             var antennae = Path()
-            antennae.move(to: pt(31.45, 44.32))
-            antennae.addLine(to: pt(22.44, 29.90))
-            antennae.move(to: pt(68.55, 44.32))
-            antennae.addLine(to: pt(77.56, 29.90))
+            antennae.move(to: pt(31.45, 44.32)); antennae.addLine(to: pt(22.44, 29.90))
+            antennae.move(to: pt(68.55, 44.32)); antennae.addLine(to: pt(77.56, 29.90))
             ctx.stroke(antennae, with: .color(tint), style: stroke)
 
-            // Tangent-rounded Android dome outline
             var head = Path()
             head.move(to: pt(50.0 - cornerDX, baseY))
-            head.addArc(
-                center: pt(50.0 - cornerDX, baseY - cornerR),
-                radius: cornerR * s,
-                startAngle: .degrees(90),
-                endAngle: .degrees(180 - alphaDeg),
-                clockwise: false
-            )
-            head.addArc(
-                center: pt(50.0, baseY),
-                radius: domeR * s,
-                startAngle: .degrees(180 - alphaDeg),
-                endAngle: .degrees(alphaDeg),
-                clockwise: false
-            )
-            head.addArc(
-                center: pt(50.0 + cornerDX, baseY - cornerR),
-                radius: cornerR * s,
-                startAngle: .degrees(alphaDeg),
-                endAngle: .degrees(90),
-                clockwise: false
-            )
+            head.addArc(center: pt(50.0 - cornerDX, baseY - cornerR), radius: cornerR * s, startAngle: .degrees(90), endAngle: .degrees(180 - alphaDeg), clockwise: false)
+            head.addArc(center: pt(50.0, baseY), radius: domeR * s, startAngle: .degrees(180 - alphaDeg), endAngle: .degrees(alphaDeg), clockwise: false)
+            head.addArc(center: pt(50.0 + cornerDX, baseY - cornerR), radius: cornerR * s, startAngle: .degrees(alphaDeg), endAngle: .degrees(90), clockwise: false)
             head.closeSubpath()
             ctx.stroke(head, with: .color(tint), style: stroke)
 
-            // Eyes
             ctx.fill(Path(ellipseIn: rect(36.5 - 3.8, 58.5 - 3.8, 7.6, 7.6)), with: .color(tint))
             ctx.fill(Path(ellipseIn: rect(63.5 - 3.8, 58.5 - 3.8, 7.6, 7.6)), with: .color(tint))
         }

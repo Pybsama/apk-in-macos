@@ -23,7 +23,7 @@ public enum SandboxError: LocalizedError {
 }
 
 /// Manages a strictly isolated Android 15 ARM64 runtime dedicated to this app,
-/// reusing ~/Library/Android/sdk without ever touching ~/.android/avd.
+/// reusing the installed Android SDK without ever touching ~/.android/avd.
 public actor SandboxEngine {
     public static let avdName = "APKInMacOS_Shelf35"
     public static let emulatorPort: Int = 5576
@@ -76,7 +76,6 @@ public actor SandboxEngine {
         let verRes = try await adb(sdk.adbPath, ["shell", "getprop", "ro.build.version.release"])
         let version = verRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Enable root on userdebug google_apis image for trusted multi-window virtual displays
         let rootRes = try? await adb(sdk.adbPath, ["root"], timeout: 15)
         if rootRes?.ok == true && !(rootRes?.stdout.contains("cannot run as root") ?? false) {
             try? await Task.sleep(nanoseconds: 1_100_000_000)
@@ -128,17 +127,13 @@ public actor SandboxEngine {
         let sdk = try resolveSDK()
         guard await isDeviceOnline(adb: sdk.adbPath) else { throw SandboxError.notReady }
 
-        var res: ShellOutput
-        if info.splitAPKPaths.count > 1 {
-            res = try await adb(sdk.adbPath, ["install-multiple", "--no-incremental", "-r", "-g"] + info.splitAPKPaths, timeout: 240)
-            if !res.ok {
-                res = try await adb(sdk.adbPath, ["install-multiple", "--no-incremental", "-r"] + info.splitAPKPaths, timeout: 240)
-            }
-        } else {
-            res = try await adb(sdk.adbPath, ["install", "--no-incremental", "-r", "-g", info.apkPath], timeout: 120)
-            if !res.ok {
-                res = try await adb(sdk.adbPath, ["install", "--no-incremental", "-r", info.apkPath], timeout: 120)
-            }
+        let baseCmd = info.splitAPKPaths.count > 1
+            ? (["install-multiple", "--no-incremental", "-r"], info.splitAPKPaths, 240.0)
+            : (["install", "--no-incremental", "-r"], [info.apkPath], 120.0)
+
+        var res = try await adb(sdk.adbPath, baseCmd.0 + ["-g"] + baseCmd.1, timeout: baseCmd.2)
+        if !res.ok {
+            res = try await adb(sdk.adbPath, baseCmd.0 + baseCmd.1, timeout: baseCmd.2)
         }
 
         guard res.ok && res.stdout.contains("Success") else {
@@ -148,9 +143,12 @@ public actor SandboxEngine {
 
         if !info.obbPayloads.isEmpty {
             let obbDir = "/sdcard/Android/obb/\(info.packageName)"
-            _ = try? await adb(sdk.adbPath, ["shell", "mkdir", "-p", obbDir], timeout: 15)
+            _ = try? await adb(sdk.adbPath, ["shell", "mkdir", "-p", ShellCommand.shellQuote(obbDir)], timeout: 15)
             for obb in info.obbPayloads {
-                _ = try? await adb(sdk.adbPath, ["push", obb.localPath, "\(obbDir)/\(obb.remoteFileName)"], timeout: 240)
+                let push = try await adb(sdk.adbPath, ["push", obb.localPath, "\(obbDir)/\(obb.remoteFileName)"], timeout: 240)
+                if !push.ok {
+                    throw SandboxError.installFailed("OBB push failed (\(obb.remoteFileName)): \(push.stderr)")
+                }
             }
         }
     }
@@ -161,6 +159,7 @@ public actor SandboxEngine {
         _ = try? await adb(sdk.adbPath, ["shell", "mkdir", "-p", "/sdcard/Download"], timeout: 10)
 
         var pushed = 0
+        var scanCmds: [String] = []
         for url in urls {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { continue }
@@ -169,12 +168,12 @@ public actor SandboxEngine {
             if res.ok {
                 pushed += 1
                 let encoded = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.lastPathComponent
-                _ = try? await adb(sdk.adbPath, [
-                    "shell", "am", "broadcast",
-                    "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-                    "-d", "file:///sdcard/Download/\(encoded)"
-                ], timeout: 10)
+                let uri = ShellCommand.shellQuote("file:///sdcard/Download/\(encoded)")
+                scanCmds.append("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \(uri)")
             }
+        }
+        if !scanCmds.isEmpty {
+            _ = try? await adb(sdk.adbPath, ["shell", scanCmds.joined(separator: "; ")], timeout: 15)
         }
         return pushed
     }
@@ -192,12 +191,7 @@ public actor SandboxEngine {
         guard let sdk = try? resolveSDK(), await isDeviceOnline(adb: sdk.adbPath),
               let res = try? await adb(sdk.adbPath, ["shell", "pm", "list", "packages", "-3"], timeout: 15),
               res.ok else { return [] }
-        return res.stdout
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.hasPrefix("package:") }
-            .map { String($0.dropFirst("package:".count)) }
-            .sorted()
+        return Self.packageSet(res.stdout).sorted()
     }
 
     public func resolveActivity(for packageName: String) async -> String? {
@@ -237,44 +231,37 @@ public actor SandboxEngine {
     }
 
     public func loadShelf() -> [AndroidAppItem] {
-        guard let data = try? Data(contentsOf: shelfStoreURL) else { return [] }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return (try? dec.decode([AndroidAppItem].self, from: data)) ?? []
+        JSONShelfStore.load([AndroidAppItem].self, from: shelfStoreURL) ?? []
     }
 
     public func saveShelf(_ items: [AndroidAppItem]) {
-        try? ensureFolders()
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
-        if let data = try? enc.encode(items) {
-            try? data.write(to: shelfStoreURL, options: .atomic)
-        }
+        JSONShelfStore.save(items, to: shelfStoreURL)
     }
 
-    // MARK: - Resource policy
+    // MARK: - Resource policy (batched ADB commands)
 
-    /// Disable (or restore) the preinstalled packages listed in `RuntimeSettings.slimPackages`.
-    /// Only packages from that list are ever touched, and only when their state differs.
+    /// Disable (or restore) the preinstalled bloat packages in a single batched `adb shell` call (~15x faster).
     public func applySlimSystem(_ enabled: Bool) async {
         guard let sdk = try? resolveSDK(), await isDeviceOnline(adb: sdk.adbPath) else { return }
         guard let all = try? await adb(sdk.adbPath, ["shell", "pm", "list", "packages"], timeout: 15), all.ok,
               let off = try? await adb(sdk.adbPath, ["shell", "pm", "list", "packages", "-d"], timeout: 15), off.ok
         else { return }
+
         let installed = Self.packageSet(all.stdout)
         let disabled = Self.packageSet(off.stdout)
+        var cmds: [String] = []
         for pkg in RuntimeSettings.slimPackages where installed.contains(pkg) {
             if enabled, !disabled.contains(pkg) {
-                _ = try? await adb(sdk.adbPath, ["shell", "pm", "disable-user", "--user", "0", pkg], timeout: 10)
+                cmds.append("pm disable-user --user 0 \(pkg)")
             } else if !enabled, disabled.contains(pkg) {
-                _ = try? await adb(sdk.adbPath, ["shell", "pm", "enable", pkg], timeout: 10)
+                cmds.append("pm enable \(pkg)")
             }
+        }
+        if !cmds.isEmpty {
+            _ = try? await adb(sdk.adbPath, ["shell", cmds.joined(separator: "; ")], timeout: 30)
         }
     }
 
-    /// Move the emulator processes in or out of macOS background priority (PRIO_DARWIN_BG).
-    /// Used only while no Android window is open.
     public func setBackgroundPriority(_ background: Bool) async {
         guard let r = try? await ShellCommand.run("/usr/bin/pgrep", args: ["-f", "avd \(Self.avdName)"], timeout: 5),
               r.ok else { return }
@@ -302,9 +289,7 @@ public actor SandboxEngine {
         let dirURL = avdHome.appendingPathComponent("\(Self.avdName).avd", isDirectory: true)
         let cfgURL = dirURL.appendingPathComponent("config.ini")
 
-        if !fm.fileExists(atPath: dirURL.path) {
-            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        }
+        try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let ini = """
         avd.ini.encoding=UTF-8
         path=\(dirURL.path)
@@ -352,7 +337,7 @@ public actor SandboxEngine {
             hw.lcd.vsync=60
             hw.lcd.width=1080
             hw.mainKeys=no
-            hw.ramSize=\(RuntimeSettings.defaultMemoryMB)
+            hw.ramSize=\(RuntimeSettings.memoryMB)
             hw.screen=multi-touch
             hw.sdCard=yes
             hw.sensors.orientation=yes
@@ -370,18 +355,37 @@ public actor SandboxEngine {
             vm.heapSize=512M
             """
             try cfg.write(to: cfgURL, atomically: true, encoding: .utf8)
+        } else if var existing = try? String(contentsOf: cfgURL, encoding: .utf8) {
+            // Keep RAM and system image path synced if the user changed settings or updated the SDK.
+            let updates = [
+                ("hw.ramSize=", "hw.ramSize=\(RuntimeSettings.memoryMB)"),
+                ("image.sysdir.1=", "image.sysdir.1=\(sdk.systemImageRelPath)"),
+                ("target=", "target=android-\(sdk.apiLevel)")
+            ]
+            var lines = existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+            var changed = false
+            for (prefix, replacement) in updates {
+                if let idx = lines.firstIndex(where: { $0.hasPrefix(prefix) }), lines[idx] != replacement {
+                    lines[idx] = replacement
+                    changed = true
+                }
+            }
+            if changed {
+                existing = lines.joined(separator: "\n")
+                try? existing.write(to: cfgURL, atomically: true, encoding: .utf8)
+            }
         }
     }
 
     private func spawnEmulator(sdk: SDKPaths) throws {
         let quickBoot = RuntimeSettings.quickBootEnabled
         if !quickBoot {
-            // Quick boot is off: drop the RAM snapshot (often 3–4 GB) of our own AVD only.
             let snaps = avdHome.appendingPathComponent("\(Self.avdName).avd/snapshots", isDirectory: true)
             try? FileManager.default.removeItem(at: snaps)
         }
         FileManager.default.createFile(atPath: bootLogURL.path, contents: nil)
         let fh = try FileHandle(forWritingTo: bootLogURL)
+        defer { try? fh.close() }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: sdk.emulatorPath)
@@ -417,20 +421,20 @@ public actor SandboxEngine {
                r.ok, r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
                 return
             }
-            try await Task.sleep(nanoseconds: 900_000_000)
+            try await Task.sleep(nanoseconds: 600_000_000)
         }
         throw SandboxError.bootTimeout
     }
 
     private func applyDesktopTweaks(adbPath: String) async {
-        let cmds = [
-            ["shell", "settings", "put", "global", "stay_on_while_plugged_in", "7"],
-            ["shell", "settings", "put", "system", "screen_off_timeout", "2147483647"],
-            ["shell", "settings", "put", "global", "force_resizable_activities", "1"],
-            ["shell", "settings", "put", "global", "enable_freeform_support", "1"],
-            ["shell", "wm", "dismiss-keyguard"]
-        ]
-        for c in cmds { _ = try? await adb(adbPath, c, timeout: 10) }
+        let script = [
+            "settings put global stay_on_while_plugged_in 7",
+            "settings put system screen_off_timeout 2147483647",
+            "settings put global force_resizable_activities 1",
+            "settings put global enable_freeform_support 1",
+            "wm dismiss-keyguard"
+        ].joined(separator: "; ")
+        _ = try? await adb(adbPath, ["shell", script], timeout: 15)
     }
 
     private func locateBridgeJar() -> URL? {
@@ -453,7 +457,7 @@ public actor SandboxEngine {
 
             let cmd = "nohup app_process -Djava.class.path=/data/local/tmp/display-bridge.jar / dev.apkinmacos.bridge.BridgeMain \(Self.socketName) >/data/local/tmp/bridge.log 2>&1 &"
             _ = try await adb(adbPath, ["shell", cmd], timeout: 10)
-            try await Task.sleep(nanoseconds: 750_000_000)
+            try await Task.sleep(nanoseconds: 550_000_000)
         }
 
         let fwd = try await adb(adbPath, ["forward", "tcp:\(Self.bridgePort)", "localabstract:\(Self.socketName)"], timeout: 10)

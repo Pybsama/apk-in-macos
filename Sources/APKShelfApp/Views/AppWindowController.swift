@@ -21,6 +21,7 @@ public final class AppWindowController: NSWindowController, NSWindowDelegate, Br
     private var resizingByCode = false
     private var closed = false
     private var paintedFirstFrame = false
+    private nonisolated let firstFrameGate = OnceGate()
 
     private let barHeight: CGFloat = 34
 
@@ -83,8 +84,9 @@ public final class AppWindowController: NSWindowController, NSWindowDelegate, Br
         wireEvents()
 
         bridge.delegate = self
-        decoder.onNeedSyncFrame = { [weak self] in
-            self?.bridge.requestSyncFrame()
+        let weakBridge = bridge
+        decoder.onNeedSyncFrame = { [weak weakBridge] in
+            weakBridge?.requestSyncFrame()
         }
     }
 
@@ -309,7 +311,9 @@ public final class AppWindowController: NSWindowController, NSWindowDelegate, Br
 
     public nonisolated func bridge(_ client: BridgeClient, didReceiveFrame data: Data, ptsUs: Int64, isKeyframe: Bool) {
         decoder.pushFrame(data, ptsUs: ptsUs, isKeyframe: isKeyframe)
-        Task { @MainActor in self.revealVideoIfNeeded() }
+        if firstFrameGate.tryFire() {
+            Task { @MainActor in self.revealVideoIfNeeded() }
+        }
     }
 
     public nonisolated func bridge(_ client: BridgeClient, didResize width: Int32, height: Int32) {
@@ -325,6 +329,18 @@ public final class AppWindowController: NSWindowController, NSWindowDelegate, Br
     }
 
     private func align16(_ v: Int32) -> Int32 { max(16, (v + 8) & ~15) }
+}
+
+private final class OnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func tryFire() -> Bool {
+        lock.withLock {
+            if fired { return false }
+            fired = true
+            return true
+        }
+    }
 }
 
 @Observable
