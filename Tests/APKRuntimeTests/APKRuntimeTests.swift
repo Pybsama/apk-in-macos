@@ -23,6 +23,23 @@ import Testing
     #expect(parsed.rasterIcons.max(by: { $0.density < $1.density })?.entryPath == "res/mipmap-xxxhdpi/ic_launcher.png")
 }
 
+@Test func badgingParserKeepsApostrophesInAppNames() throws {
+    let package = "package: name='dev.example.badging' versionCode='7' versionName='1.0-alpha'"
+    let english = "application-label:'Reader's Choice & Today's Notes'"
+    let localized = "application-label-zh-CN:'Sam's 记事本'"
+    let fallback = "application: label='James' Notes' icon='res/drawable/icon.png'"
+
+    let standard = try APKParser.parseBadging([package, english].joined(separator: "\n"))
+    #expect(standard.appName == "Reader's Choice & Today's Notes")
+
+    let chinese = try APKParser.parseBadging([package, english, localized].joined(separator: "\n"))
+    #expect(chinese.appName == "Sam's 记事本")
+
+    let summary = try APKParser.parseBadging([package, fallback].joined(separator: "\n"))
+    #expect(summary.appName == "James' Notes")
+    #expect(summary.rasterIcons.first?.entryPath == "res/drawable/icon.png")
+}
+
 @Test func arm64CompatibilityCheckFlagsNonArm64() {
     let ok = APKPackageInfo(
         apkPath: "/tmp/ok.apk", packageName: "a.b", appName: "OK",

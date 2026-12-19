@@ -217,7 +217,7 @@ public enum APKParser {
                     }
                 }
             } else if line.hasPrefix("application:") {
-                if labelDefault.isEmpty, let l = quotedValue(in: line, key: "label") {
+                if labelDefault.isEmpty, let l = quotedValue(in: line, key: "label", before: "icon") {
                     labelDefault = l
                 }
                 if let ic = quotedValue(in: line, key: "icon") {
@@ -281,11 +281,18 @@ public enum APKParser {
         return out.path
     }
 
-    private static func quotedValue(in line: String, key: String) -> String? {
+    private static func quotedValue(in line: String, key: String, before nextKey: String? = nil) -> String? {
         let needle = "\(key)='"
         guard let r = line.range(of: needle) else { return nil }
         let tail = line[r.upperBound...]
-        guard let end = tail.firstIndex(of: "'") else { return nil }
+        // aapt2 prints literal apostrophes inside labels, including before a space.
+        let end: String.Index?
+        if let nextKey {
+            end = tail.range(of: "' \(nextKey)='", options: .backwards)?.lowerBound ?? tail.lastIndex(of: "'")
+        } else {
+            end = tail.firstIndex(of: "'")
+        }
+        guard let end else { return nil }
         return String(tail[..<end])
     }
 
@@ -294,7 +301,7 @@ public enum APKParser {
         let rest = line[line.index(after: c)...]
         guard let q1 = rest.firstIndex(of: "'") else { return nil }
         let after = rest[rest.index(after: q1)...]
-        guard let q2 = after.firstIndex(of: "'") else { return nil }
+        guard let q2 = after.lastIndex(of: "'") else { return nil }
         return String(after[..<q2])
     }
 
